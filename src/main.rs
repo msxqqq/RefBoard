@@ -1,0 +1,672 @@
+#![windows_subsystem = "windows"]
+mod media;
+mod overlay;
+mod scene;
+#[cfg(test)]
+mod tests;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use media::*;
+use rfd::FileDialog;
+use scene::{Loaded, Scene};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::Write,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    thread,
+};
+use tao::{
+    dpi::LogicalSize,
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    platform::windows::{IconExtWindows, WindowBuilderExtWindows},
+    window::{Icon, ResizeDirection::*, Window, WindowBuilder},
+};
+use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+enum Msg {
+    Input(Value),
+    Hover(bool),
+    Drop(Vec<PathBuf>, (i32, i32)),
+    Loaded(PathBuf, Loaded),
+    Saved(PathBuf),
+    Failed(String),
+    Converted(u64, Media),
+    Exit,
+}
+const MOVIES: &[&str] = &[
+    "mp4", "webm", "mov", "m4v", "mkv", "avi", "wmv", "flv", "ogv",
+];
+const IMAGES: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "avif", "gif", "bmp", "svg", "ico", "jfif", "tif", "tiff", "tga",
+    "heif", "heic",
+];
+fn send(web: &WebView, v: Value) {
+    let _ = web.evaluate_script(&format!("window.receive({v})"));
+}
+fn picker() -> FileDialog {
+    FileDialog::new()
+        .add_filter(
+            "所有支持的文件",
+            &[&["rboard", "pur"][..], IMAGES, MOVIES].concat(),
+        )
+        .add_filter("场景", &["rboard", "pur"])
+        .add_filter("视频", MOVIES)
+        .add_filter("图像", IMAGES)
+}
+struct App {
+    web: WebView,
+    win: Window,
+    proxy: EventLoopProxy<Msg>,
+    store: Store,
+    current: Option<PathBuf>,
+    pending: Vec<PathBuf>,
+    recent: Vec<PathBuf>,
+    dir: PathBuf,
+    next: u64,
+    busy: bool,
+    dirty: bool,
+    drag_origin: Option<tao::dpi::PhysicalPosition<i32>>,
+    overlay: overlay::Overlay,
+}
+impl App {
+    fn notify(&self, v: Value) {
+        send(&self.web, v)
+    }
+    fn title(&self) {
+        let name = self
+            .current
+            .as_deref()
+            .and_then(Path::file_stem)
+            .unwrap_or_default()
+            .to_string_lossy();
+        self.win.set_title(&format!(
+            "{}{}{}RefBoard",
+            if self.dirty { "*" } else { "" },
+            name,
+            if name.is_empty() { "" } else { " - " }
+        ))
+    }
+    fn update_recent(&mut self, path: PathBuf) {
+        self.recent.retain(|p| p != &path && p.exists());
+        self.recent.insert(0, path);
+        self.recent.truncate(8);
+        if let Ok(raw) = serde_json::to_vec(&self.recent) {
+            let _ = fs::write(self.dir.join("recent.json"), raw);
+        }
+    }
+    fn home(&self) {
+        let recent:Vec<_>=self.recent.iter().enumerate().map(|(index,p)|{
+            let age=p.metadata().ok().and_then(|m|m.modified().ok()).and_then(|t|t.elapsed().ok()).map(|d|d.as_secs()/60).unwrap_or(0);
+            json!({"index":index,"name":p.file_stem().unwrap_or_default().to_string_lossy(),"age":age,"preview":scene::preview(p).unwrap_or_default()})
+        }).collect();
+        self.notify(json!({"event":"home","recent":recent}))
+    }
+    fn task(&mut self, label: &str, job: impl FnOnce() -> Result<Msg> + Send + 'static) {
+        self.busy = true;
+        self.notify(json!({"event":"busy","text":label}));
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let msg = job().unwrap_or_else(|e| Msg::Failed(e.to_string()));
+            let _ = proxy.send_event(msg);
+        });
+    }
+    fn add(&mut self, assets: Vec<Media>, position: Value) {
+        let infos: Vec<_> = assets.iter().map(|m| m.info.clone()).collect();
+        self.store
+            .lock()
+            .unwrap()
+            .extend(assets.into_iter().map(|m| (m.info.id, m)));
+        self.notify(json!({"event":"add","assets":infos,"position":position}))
+    }
+    fn files(&mut self, paths: Vec<PathBuf>, position: Value) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        if self.busy {
+            return Err("请等待当前操作完成".into());
+        }
+        if let Some(board) = paths
+            .iter()
+            .find(|p| matches!(extension(p).as_str(), "rboard" | "pur"))
+        {
+            if paths.len() != 1 {
+                return Err("请单独打开一个场景".into());
+            }
+            self.pending = vec![board.clone()];
+            self.notify(json!({"event":"request","action":"load"}));
+            return Ok(());
+        }
+        let mut all = vec![];
+        for p in paths {
+            if p.is_dir() {
+                let mut sub: Vec<_> = fs::read_dir(p)?
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file() && mime(&extension(p)).is_some())
+                    .collect();
+                sub.sort();
+                all.extend(sub)
+            } else {
+                all.push(p)
+            }
+        }
+        let count = all.len();
+        let mut assets = vec![];
+        for path in all {
+            self.next += 1;
+            if let Ok(m) = Media::from_path(path, self.next) {
+                assets.push(m)
+            }
+        }
+        if assets.is_empty() {
+            return Err("未找到可读取的图像或视频".into());
+        }
+        if count != assets.len() {
+            self.notify(json!({"event":"toast","text":format!("跳过 {} 个不支持的文件",count-assets.len())}))
+        }
+        self.add(assets, position);
+        Ok(())
+    }
+    fn input(&mut self, v: Value) -> Result<()> {
+        let kind = v["kind"].as_str().unwrap_or("");
+        if self.busy && !matches!(kind, "endMove" | "resize" | "minimize" | "dirty" | "pass") {
+            return Ok(());
+        }
+        match kind {
+            "ready" => {
+                self.home();
+                self.files(
+                    env::args_os().skip(1).map(PathBuf::from).collect(),
+                    Value::Null,
+                )?
+            }
+            "dirty" => {
+                self.dirty = v["value"] == true;
+                self.title()
+            }
+            "open" | "images" | "video" => {
+                let dialog = match kind {
+                    "images" => FileDialog::new()
+                        .add_filter("图像", IMAGES)
+                        .add_filter("视频", MOVIES),
+                    "video" => FileDialog::new().add_filter("视频", MOVIES),
+                    _ => picker(),
+                };
+                if let Some(paths) = dialog.set_parent(&self.win).pick_files() {
+                    self.files(paths, Value::Null)?
+                }
+            }
+            "recent" => {
+                if let Some(p) = v["index"]
+                    .as_u64()
+                    .and_then(|i| self.recent.get(i as usize))
+                {
+                    self.files(vec![p.clone()], Value::Null)?
+                }
+            }
+            "load" => {
+                if let Some(path) = self.pending.pop() {
+                    self.task("正在打开场景…", move || {
+                        let data = scene::load(&path)?;
+                        Ok(Msg::Loaded(path, data))
+                    });
+                }
+            }
+            "new" => {
+                self.current = None;
+                self.dirty = false;
+                self.title();
+                self.store.lock().unwrap().clear();
+                self.home()
+            }
+            "paste" => {
+                let bytes = STANDARD.decode(v["data"].as_str().ok_or("剪贴板为空")?)?;
+                self.next += 1;
+                let info = Info {
+                    id: self.next,
+                    size: bytes.len() as u64,
+                    name: "粘贴图像.png".into(),
+                    ext: "png".into(),
+                };
+                self.add(
+                    vec![Media {
+                        info,
+                        source: Source::Bytes(Arc::new(bytes)),
+                    }],
+                    Value::Null,
+                )
+            }
+            "layout" => {
+                let mut items: Vec<scene::Item> = serde_json::from_value(v["items"].clone())?;
+                scene::layout(
+                    &mut items,
+                    &serde_json::from_value(v["selected"].clone())?,
+                    v["action"].as_str().unwrap_or(""),
+                );
+                self.notify(json!({"event":"layout","items":items,"fit":v["fit"]}))
+            }
+            "save" => {
+                let path = if v["as"] == true {
+                    None
+                } else {
+                    self.current.clone()
+                }
+                .or_else(|| {
+                    FileDialog::new()
+                        .set_parent(&self.win)
+                        .add_filter("RefBoard 场景", &["rboard"])
+                        .set_file_name("场景.rboard")
+                        .save_file()
+                });
+                if let Some(mut path) = path {
+                    if path.extension().is_none() {
+                        path.set_extension("rboard");
+                    }
+                    let scene: Scene = serde_json::from_value(v["scene"].clone())?;
+                    let store = self.store.clone();
+                    self.task("正在打包场景…", move || {
+                        scene::save(&path, scene, &store)?;
+                        Ok(Msg::Saved(path))
+                    })
+                } else {
+                    self.notify(json!({"event":"cancel"}))
+                }
+            }
+            "export" => {
+                if let Some(path) = FileDialog::new()
+                    .set_parent(&self.win)
+                    .add_filter("PNG 图像", &["png"])
+                    .set_file_name("场景.png")
+                    .save_file()
+                {
+                    if extension(&path) != "png" {
+                        return Err("请选择 .png 文件名".into());
+                    }
+                    let mut temp =
+                        tempfile::NamedTempFile::new_in(path.parent().ok_or("目录不可用")?)?;
+                    temp.write_all(&STANDARD.decode(v["data"].as_str().ok_or("图像为空")?)?)?;
+                    temp.persist(path)?;
+                    self.notify(json!({"event":"toast","text":"图像已导出"}))
+                }
+            }
+            "convert" => {
+                let id = v["asset"].as_u64().ok_or("找不到素材")?;
+                let src = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .cloned()
+                    .ok_or("找不到素材")?;
+                self.next += 1;
+                let next = self.next;
+                self.task("正在用 FFmpeg 转换媒体…", move || {
+                    Ok(Msg::Converted(id, convert(src, next)?))
+                })
+            }
+            "shiftWindow" => {
+                let origin = *self.drag_origin.get_or_insert(self.win.outer_position()?);
+                let scale = self.win.scale_factor();
+                let dx = (v["x"].as_f64().unwrap_or(0.) * scale).round() as i32;
+                let dy = (v["y"].as_f64().unwrap_or(0.) * scale).round() as i32;
+                self.win.set_outer_position(tao::dpi::PhysicalPosition::new(
+                    origin.x + dx,
+                    origin.y + dy,
+                ));
+            }
+            "endMove" => self.drag_origin = None,
+            "pass" => {
+                let enabled = self.overlay.toggle(&self.win)?;
+                let text = if enabled {
+                    "鼠标穿透已开启，按 Ctrl+T 恢复操作"
+                } else {
+                    "已恢复鼠标操作"
+                };
+                self.notify(json!({"event":"toast","text":text}));
+            }
+            "opacity" => {
+                let target = v["level"].as_i64().and_then(|n| i32::try_from(n).ok());
+                let level = self
+                    .overlay
+                    .opacity(&self.win, target, v["increase"] == true)?;
+                self.notify(json!({"event":"opacity","level":level,"shortcut":target.is_none()}));
+            }
+            "fitWindow" => {
+                let w = v["width"].as_f64().unwrap_or(800.);
+                let h = v["height"].as_f64().unwrap_or(500.);
+                if let Some(monitor) = self.win.current_monitor() {
+                    let screen = monitor.size().to_logical::<f64>(self.win.scale_factor());
+                    self.win.set_inner_size(LogicalSize::new(
+                        w.min(screen.width),
+                        h.min(screen.height),
+                    ));
+                }
+            }
+            "resize" => {
+                let dir = match v["dir"].as_str() {
+                    Some("n") => North,
+                    Some("s") => South,
+                    Some("e") => East,
+                    Some("w") => West,
+                    Some("nw") => NorthWest,
+                    Some("ne") => NorthEast,
+                    Some("sw") => SouthWest,
+                    _ => SouthEast,
+                };
+                let _ = self.win.drag_resize_window(dir);
+            }
+            "minimize" => self.win.set_minimized(true),
+            "maximize" => {
+                self.win.set_maximized(!self.win.is_maximized());
+            }
+            "layer" => {
+                self.win.set_always_on_bottom(false);
+                self.win.set_always_on_top(false);
+                if v["mode"] == "top" {
+                    self.win.set_always_on_top(true)
+                }
+                if v["mode"] == "bottom" {
+                    self.win.set_always_on_bottom(true)
+                }
+            }
+            "newWindow" => {
+                Command::new(env::current_exe()?).spawn()?;
+            }
+            "exit" => {
+                let _ = self.proxy.send_event(Msg::Exit);
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    fn handle(&mut self, msg: Msg) -> Result<()> {
+        match msg {
+            Msg::Input(v) => return self.input(v),
+            Msg::Hover(active) => {
+                self.notify(json!({"event":"hover","active":active}));
+                return Ok(());
+            }
+            Msg::Drop(paths, (x, y)) => {
+                self.notify(json!({"event":"hover","active":false}));
+                let scale = self.win.scale_factor();
+                return self.files(paths, json!([x as f64 / scale, y as f64 / scale]));
+            }
+            _ => {
+                self.busy = false;
+                self.notify(json!({"event":"busy","text":""}))
+            }
+        }
+        match msg {
+            Msg::Loaded(path, mut data) => {
+                let pur = extension(&path) == "pur";
+                self.current = if pur { None } else { Some(path.clone()) };
+                if !pur {
+                    self.update_recent(path)
+                }
+                self.dirty = pur;
+                self.title();
+                let mut map = std::collections::HashMap::new();
+                let mut store = self.store.lock().unwrap();
+                store.clear();
+                for mut m in data.assets {
+                    self.next += 1;
+                    map.insert(m.info.id, self.next);
+                    m.info.id = self.next;
+                    store.insert(self.next, m);
+                }
+                for i in &mut data.scene.items {
+                    if i.asset != 0 {
+                        i.asset = map[&i.asset]
+                    }
+                }
+                let infos: Vec<_> = store.values().map(|m| m.info.clone()).collect();
+                drop(store);
+                self.notify(json!({"event":"loaded","items":data.scene.items,"camera":data.scene.camera,"assets":infos,"pur":pur,"skipped":data.skipped}))
+            }
+            Msg::Saved(path) => {
+                self.current = Some(path.clone());
+                self.update_recent(path);
+                self.dirty = false;
+                self.title();
+                self.notify(json!({"event":"saved"}));
+            }
+            Msg::Converted(old, m) => {
+                let info = m.info.clone();
+                self.store.lock().unwrap().insert(info.id, m);
+                self.notify(json!({"event":"converted","old":old,"info":info}))
+            }
+            Msg::Failed(s) => return Err(s.into()),
+            _ => (),
+        }
+        Ok(())
+    }
+}
+fn convert(src: Media, id: u64) -> Result<Media> {
+    let ffmpeg = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or("找不到 FFmpeg")?
+        .join("Microsoft/WinGet/Links/ffmpeg.exe");
+    if !ffmpeg.exists() {
+        return Err("播放此格式需要 WinGet 版 FFmpeg".into());
+    }
+    let video = MOVIES.contains(&src.info.ext.as_str());
+    let mut input = tempfile::Builder::new()
+        .suffix(&format!(".{}", src.info.ext))
+        .tempfile()?;
+    src.copy(0, src.info.size, &mut input)?;
+    input.flush()?;
+    let ext = if video { "mp4" } else { "png" };
+    let out = tempfile::Builder::new()
+        .suffix(&format!(".{ext}"))
+        .tempfile()?;
+    let mut cmd = Command::new(ffmpeg);
+    cmd.creation_flags(0x08000000)
+        .args([
+            "-y",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+        ])
+        .arg(input.path());
+    if video {
+        cmd.args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-vf",
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+        ]);
+    } else {
+        cmd.args(["-frames:v", "1"]);
+    }
+    if !cmd.arg(out.path()).status()?.success() {
+        return Err("FFmpeg 无法转换这个文件".into());
+    }
+    let size = out.as_file().metadata()?.len();
+    let name = Path::new(&src.info.name)
+        .with_extension(ext)
+        .to_string_lossy()
+        .into_owned();
+    Ok(Media {
+        info: Info {
+            id,
+            name,
+            ext: ext.into(),
+            size,
+        },
+        source: Source::Board(Arc::new(std::sync::Mutex::new(out.into_file())), 0),
+    })
+}
+fn run() -> Result<()> {
+    let dir =
+        PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("本地数据目录不可用")?).join("RefBoard");
+    fs::create_dir_all(&dir)?;
+    let recent = fs::read(dir.join("recent.json"))
+        .ok()
+        .and_then(|s| serde_json::from_slice(&s).ok())
+        .unwrap_or_default();
+    let events = overlay::event_loop(EventLoopBuilder::<Msg>::with_user_event());
+    let icon = |size| Icon::from_resource(101, Some(tao::dpi::PhysicalSize::new(size, size))).ok();
+    let win = WindowBuilder::new()
+        .with_window_icon(icon(32))
+        .with_taskbar_icon(icon(256))
+        .with_title("RefBoard")
+        .with_decorations(false)
+        // Tao initializes OLE here, before Wry registers the WebView child drop targets.
+        .with_drag_and_drop(true)
+        .with_inner_size(LogicalSize::new(1159., 708.))
+        .with_min_inner_size(LogicalSize::new(280., 180.))
+        .build(&events)?;
+    let ipc = events.create_proxy();
+    let drop_proxy = events.create_proxy();
+    let store = Store::default();
+    let media = store.clone();
+    let mut context = WebContext::new(Some(dir.join("WebView")));
+    let web = WebViewBuilder::new_with_web_context(&mut context)
+        .with_background_color((24, 24, 24, 255))
+        .with_autoplay(true)
+        .with_hotkeys_zoom(false)
+        .with_default_context_menus(false)
+        .with_browser_accelerator_keys(false)
+        .with_asynchronous_custom_protocol("board".into(), move |_, req, responder| {
+            let media = media.clone();
+            thread::spawn(move || {
+                let response = serve(req, &media).unwrap_or_else(|_| {
+                    wry::http::Response::builder()
+                        .status(404)
+                        .body(Vec::new())
+                        .unwrap()
+                });
+                responder.respond(response);
+            });
+        })
+        .with_navigation_handler(|url| {
+            url.starts_with("http://board.localhost/") || url.starts_with("board://localhost/")
+        })
+        .with_ipc_handler(move |req| {
+            if let Ok(v) = serde_json::from_str(req.body()) {
+                let _ = ipc.send_event(Msg::Input(v));
+            }
+        })
+        .with_drag_drop_handler(move |ev| {
+            let msg = match ev {
+                DragDropEvent::Enter { .. } => Msg::Hover(true),
+                DragDropEvent::Leave => Msg::Hover(false),
+                DragDropEvent::Drop { paths, position } => Msg::Drop(paths, position),
+                _ => return true,
+            };
+            let _ = drop_proxy.send_event(msg);
+            true
+        })
+        .with_url("board://localhost/")
+        .build(&win)?;
+    let mut app = App {
+        web,
+        win,
+        proxy: events.create_proxy(),
+        store,
+        current: None,
+        pending: vec![],
+        recent,
+        dir,
+        next: 0,
+        dirty: false,
+        drag_origin: None,
+        overlay: overlay::Overlay::default(),
+        busy: false,
+    };
+    // Windows routes a drag to one target. Tao reports one event per file
+    // for drops on the parent, whereas Wry supplies the entire selection.
+    let mut dropped = Vec::new();
+    let mut maximized = false;
+    events.run(move |event, _, control| {
+        *control = ControlFlow::Wait;
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_),
+                ..
+            } => {
+                let current = app.win.is_maximized();
+                if current != maximized {
+                    maximized = current;
+                    app.notify(json!({"event":"max","value":current}));
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::HoveredFile(_),
+                ..
+            } => {
+                app.notify(json!({"event":"hover","active":true}));
+            }
+            Event::WindowEvent {
+                event: WindowEvent::HoveredFileCancelled,
+                ..
+            } => {
+                app.notify(json!({"event":"hover","active":false}));
+            }
+            Event::WindowEvent {
+                event: WindowEvent::DroppedFile(path),
+                ..
+            } => dropped.push(path),
+            Event::MainEventsCleared if !dropped.is_empty() => {
+                let point = match (app.win.cursor_position(), app.win.inner_position()) {
+                    (Ok(cursor), Ok(origin)) => {
+                        (cursor.x as i32 - origin.x, cursor.y as i32 - origin.y)
+                    }
+                    _ => {
+                        let size = app.win.inner_size();
+                        (size.width as i32 / 2, size.height as i32 / 2)
+                    }
+                };
+                if let Err(e) = app.handle(Msg::Drop(std::mem::take(&mut dropped), point)) {
+                    app.notify(json!({"event":"error","text":e.to_string()}));
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                if !app.busy {
+                    if app.dirty {
+                        app.notify(json!({"event":"request","action":"exit"}))
+                    } else {
+                        *control = ControlFlow::Exit
+                    }
+                }
+            }
+            Event::UserEvent(Msg::Exit) => *control = ControlFlow::Exit,
+            Event::UserEvent(msg) => {
+                if let Err(e) = app.handle(msg) {
+                    app.notify(json!({"event":"error","text":e.to_string()}))
+                }
+            }
+            _ => (),
+        }
+    })
+}
+fn main() {
+    if let Err(e) = run() {
+        rfd::MessageDialog::new()
+            .set_title("RefBoard")
+            .set_description(e.to_string())
+            .show();
+    }
+}

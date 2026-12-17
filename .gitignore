@@ -1,0 +1,9 @@
+/target/
+/dist/
+*.pdb
+*.rboard
+*.pur
+*.log
+.env
+.vs/
+.idea/

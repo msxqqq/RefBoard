@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'"
+    />
+    <link rel="stylesheet" href="style.css" />
+    <title>RefBoard</title>
+  </head>
+  <body>
+    <div id="home">
+      <div id="prompt">
+        <canvas width="300" height="268"></canvas>
+        <div>将图像或视频拖放到此处</div>
+      </div>
+      <section id="recent">
+        <b>最近</b>
+        <div id="cards"></div>
+        <aside><button id="browse">浏览</button></aside>
+      </section>
+    </div>
+    <div id="world"></div>
+    <canvas id="ink"></canvas>
+    <div id="marquee" hidden></div>
+    <div id="player" hidden>
+      <button id="prevFrame" title="上一帧 (,)" aria-label="上一帧"></button>
+      <button id="play" title="播放 / 暂停 (K)" aria-label="播放 / 暂停">▶</button>
+      <button id="nextFrame" title="下一帧 (.)" aria-label="下一帧"></button>
+      <time id="now"></time>
+      <input id="seek" type="range" min="0" max="10000" value="0" aria-label="播放进度" />
+      <time id="duration"></time>
+      <output id="frameNumber" title="当前帧 / 总帧数"></output>
+      <button id="sound" title="静音 / 取消静音 (M)">静音</button>
+      <button id="loop" title="循环播放">↻</button>
+      <button id="speed" title="播放速度">1×</button>
+    </div>
+    <div id="tools" hidden>
+      <input type="color" value="#ec664c" title="画笔颜色" /><input
+        type="range"
+        min="1"
+        max="28"
+        value="4"
+        title="笔宽"
+      /><button>完成</button>
+    </div>
+    <header id="titlebar">
+      <input
+        type="range"
+        id="opacity"
+        min="10"
+        max="100"
+        value="100"
+        aria-label="窗口不透明度"
+        title="窗口不透明度 100%"
+      />
+      <button id="pin" title="总在最前 (Ctrl+Shift+A)" aria-label="置顶" aria-pressed="false"></button>
+      <button id="minimize" title="最小化 (Ctrl+M)" aria-label="最小化"></button>
+      <button id="maximize" title="最大化 (Ctrl+F)" aria-label="最大化"></button>
+      <button id="closeWindow" title="关闭 (Ctrl+Q)" aria-label="关闭"></button>
+    </header>
+    <div id="menus"></div>
+    <div id="toast" hidden></div>
+    <div id="busy" hidden></div>
+    <dialog id="modal">
+      <h3></h3>
+      <div id="content"></div>
+      <footer></footer>
+    </dialog>
+    <script src="playback.js"></script>
+    <script src="board.js"></script>
+  </body>
+</html>
