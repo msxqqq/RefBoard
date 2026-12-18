@@ -69,13 +69,18 @@ pub fn database(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 impl Media {
+    pub fn ui_info(&self) -> serde_json::Value {
+        let mut value = serde_json::json!(self.info);
+        value["attachment"] = (self.info.size == 0 || mime(&self.info.ext).is_none()).into();
+        value
+    }
     pub fn from_path(path: PathBuf, id: u64) -> Result<Self> {
         let ext = extension(&path);
-        mime(&ext).ok_or("不支持的媒体格式")?;
-        let size = path.metadata()?.len();
-        if size == 0 {
-            return Err("空文件".into());
+        let meta = File::open(&path)?.metadata()?;
+        if !meta.is_file() {
+            return Err("请选择普通文件".into());
         }
+        let size = meta.len();
         let name = path
             .file_name()
             .unwrap_or_default()
@@ -90,6 +95,13 @@ impl Media {
             },
             source: Source::File(path, 0),
         })
+    }
+    pub fn extract(&self, path: &Path) -> Result<()> {
+        let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("目录不可用")?)?;
+        self.copy(0, self.info.size, &mut temp)?;
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
+        Ok(())
     }
     pub fn copy(&self, offset: u64, len: u64, mut out: impl Write) -> Result<()> {
         if offset
@@ -194,6 +206,10 @@ pub fn serve(request: Request<Vec<u8>>, store: &Store) -> Result<Response<Vec<u8
         "/playback.js" => Some((
             "text/javascript; charset=utf-8",
             include_str!("../ui/playback.js"),
+        )),
+        "/cards.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("../ui/cards.js"),
         )),
         "/style.css" => Some(("text/css; charset=utf-8", include_str!("../ui/style.css"))),
         _ => None,

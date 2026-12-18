@@ -117,11 +117,7 @@ pub fn load(path: &Path) -> Result<Loaded> {
     let mut assets = Vec::new();
     let mut seen = HashSet::new();
     for entry in info {
-        if entry.id == 0
-            || !seen.insert(entry.id)
-            || mime(&entry.ext).is_none()
-            || entry.size > size - offset
-        {
+        if entry.id == 0 || !seen.insert(entry.id) || entry.size > size - offset {
             return Err("素材目录损坏".into());
         }
         let source = Source::Board(file.clone(), offset - data_start);
@@ -253,16 +249,31 @@ fn import_pur(path: &Path) -> Result<Loaded> {
     })
 }
 
-pub fn layout(items: &mut [Item], selected: &HashSet<u64>, action: &str) {
-    let mut group: Vec<_> = items
+mod arrange;
+
+impl Item {
+    fn is_frame(&self) -> bool {
+        self.props.get("type").and_then(Value::as_str) == Some("note")
+            && self.props.get("frame") == Some(&Value::Bool(true))
+    }
+
+    fn locked(&self) -> bool {
+        self.props.get("locked") == Some(&Value::Bool(true))
+    }
+}
+
+pub fn layout(items: &mut [Item], selected: &HashSet<u64>, action: &str) -> Vec<u64> {
+    if matches!(action, "pack" | "byName" | "byOrder") {
+        return arrange::arrange(items, selected, action);
+    }
+    let group: Vec<_> = items
         .iter_mut()
         .filter(|i| {
-            (selected.is_empty() || selected.contains(&i.id))
-                && i.props.get("locked") != Some(&Value::Bool(true))
+            (selected.is_empty() || selected.contains(&i.id)) && !i.locked() && !i.is_frame()
         })
         .collect();
     if group.len() < 2 {
-        return;
+        return vec![];
     }
     let mut bounds = HashMap::new();
     for i in &group {
@@ -284,37 +295,6 @@ pub fn layout(items: &mut [Item], selected: &HashSet<u64>, action: &str) {
         right = right.max(i.x + w / 2.);
         top = top.min(i.y - h / 2.);
         bottom = bottom.max(i.y + h / 2.);
-    }
-    if action == "pack" || action == "byName" || action == "byOrder" {
-        if action == "pack" {
-            group.sort_by(|a, b| bounds[&b.id].1.total_cmp(&bounds[&a.id].1))
-        }
-        if action == "byName" {
-            group.sort_by_key(|i| {
-                i.props
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned()
-            })
-        }
-        let area: f64 = bounds.values().map(|(w, h)| w * h).sum();
-        let limit = (area * 1.5).sqrt();
-        let gap = limit * 0.008;
-        let (mut x, mut y, mut row) = (0., 0., 0_f64);
-        for i in group {
-            let (w, h) = bounds[&i.id];
-            if x > 0. && x + w > limit {
-                y += row + gap;
-                x = 0.;
-                row = 0.
-            }
-            i.x = left + x + w / 2.;
-            i.y = top + y + h / 2.;
-            x += w + gap;
-            row = row.max(h);
-        }
-        return;
     }
     let first = (group[0].w, group[0].h);
     for i in group {
@@ -348,4 +328,5 @@ pub fn layout(items: &mut [Item], selected: &HashSet<u64>, action: &str) {
             _ => {}
         }
     }
+    vec![]
 }

@@ -200,6 +200,7 @@ button:focus-visible {
 .item > img,
 .item > video,
 .item > .animation,
+.item > .file-card,
 .item > .note,
 .item > .drawing {
   display: block;
@@ -214,7 +215,59 @@ button:focus-visible {
   padding: 0.25em;
   line-height: 1.3;
 }
-.item.selected:after {
+/* Only the clipped content should intercept clicks above a frame title. */
+.item.cropped,
+.item.frame {
+  pointer-events: none;
+}
+.item.cropped > *,
+.item.frame .handle {
+  pointer-events: auto;
+}
+.note-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: #0d1117;
+  color: #30363d;
+  outline: calc(1px * var(--inv)) solid currentColor;
+}
+.frame-title {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+  width: 100%;
+  height: 2em;
+  font: 600 1em/2 "Microsoft YaHei UI", sans-serif;
+  pointer-events: auto;
+  cursor: move;
+  padding: 0 0.75em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #e6edf3;
+  background: #161b22;
+  box-shadow: inset 0 0 0 calc(1px * var(--inv)) #30363d;
+}
+.frame.fitted > .frame-title {
+  top: auto;
+  bottom: 100%;
+  width: fit-content;
+  max-width: 100%;
+  border-radius: 0.2em 0.2em 0 0;
+}
+.item.frame,
+.item.frame-member {
+  --handle: #58a6ff;
+}
+.item.frame > .handle,
+.item.frame.selected:after {
+  z-index: 2147483647;
+}
+.item.selected:after,
+.item.frame-member:after {
   position: absolute;
   inset: 0;
   content: "";
@@ -237,7 +290,8 @@ button:focus-visible {
 .item.locked .handle {
   display: none;
 }
-.item.locked {
+.item.locked,
+.item.locked .frame-title {
   cursor: default;
 }
 .handle.nw,
@@ -248,7 +302,6 @@ button:focus-visible {
 .handle.sw {
   cursor: nesw-resize;
 }
-.failure,
 .playmark {
   position: absolute;
   top: 50%;
@@ -257,8 +310,6 @@ button:focus-visible {
   background: #101010c9;
   color: white;
   white-space: nowrap;
-}
-.playmark {
   border-radius: 50%;
   padding: 0 0 0 3px;
   width: 35px;

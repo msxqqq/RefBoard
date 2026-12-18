@@ -92,9 +92,9 @@ function dialog(title, body, buttons) {
   $("modal")
     .querySelector("footer")
     .replaceChildren(
-      ...buttons.map(([label, action], index) => {
+      ...buttons.map(([label, action, validate], index) => {
         const b = button(label, () => {
-          modal.close();
+          if (!validate) modal.close();
           action?.();
         });
         if (index === buttons.length - 1) b.className = "primary";
@@ -132,8 +132,14 @@ const byId = (id) => items.find((i) => i.id === id);
 const chosen = () => items.filter((i) => selection.has(i.id));
 const movable = () => chosen().filter((i) => !i.locked);
 const single = () => (selection.size === 1 ? byId([...selection][0]) : null);
-const video = (i) => movies.has(media.get(i?.asset)?.ext);
-const gif = (i) => media.get(i?.asset)?.ext === "gif";
+const isFrame = (i) => i.type === "note" && i.frame === true;
+const hasMembers = (i) => isFrame(i) && i.memberIds.length > 0;
+// The item order also determines the layer list, saved scene and exported image.
+function framesFirst(list) {
+  return [...list.filter(isFrame), ...list.filter((i) => !isFrame(i))];
+}
+const video = (i) => !isAttachment(i) && movies.has(media.get(i?.asset)?.ext);
+const gif = (i) => !isAttachment(i) && media.get(i?.asset)?.ext === "gif";
 const src = (i) => "/media/" + i.asset;
 const toWorld = ([x, y]) => [
   (x - innerWidth / 2) / cam[2] + cam[0],
@@ -143,6 +149,22 @@ const screen = ([x, y]) => [
   (x - cam[0]) * cam[2] + innerWidth / 2,
   (y - cam[1]) * cam[2] + innerHeight / 2,
 ];
+// Cropping happens before flips and rotation. Keep the visible center in world coordinates.
+function visibleRect(i) {
+  if (!i.crop) return i;
+  const [top, right, bottom, left] = i.crop;
+  const dx = ((left - right) * i.w * (i.flipX ? -1 : 1)) / 2,
+    dy = ((top - bottom) * i.h * (i.flipY ? -1 : 1)) / 2;
+  const c = Math.cos(i.angle),
+    s = Math.sin(i.angle);
+  return {
+    x: i.x + c * dx - s * dy,
+    y: i.y + s * dx + c * dy,
+    w: i.w * (1 - left - right),
+    h: i.h * (1 - top - bottom),
+    angle: i.angle,
+  };
+}
 function bounds(list) {
   let l = Infinity,
     t = Infinity,
@@ -160,9 +182,15 @@ function bounds(list) {
   }
   return { l, t, r, b, w: r - l, h: b - t, x: (r + l) / 2, y: (t + b) / 2 };
 }
+// The title is outside a fitted frame. Include it only for framing the view and export.
+function displayRect(i) {
+  if (!hasMembers(i)) return visibleRect(i);
+  const title = frameTitleHeight(i) + frameTitleOffset(i);
+  return { x: i.x, y: i.y - title / 2, w: i.w, h: i.h + title, angle: 0 };
+}
 function fit(list = items) {
   if (!list.length) return;
-  const b = bounds(list);
+  const b = bounds(list.map(displayRect));
   const controls = list.length === 1 && (video(list[0]) || gif(list[0]));
   cam = [
     b.x,
@@ -227,9 +255,10 @@ function record(before) {
   redo = [];
   updateDirty();
 }
-function edit(fn) {
+function edit(fn, refitIds) {
   const before = snapshot();
   fn();
+  refitChangedFrames(before.items, refitIds);
   record(before);
   render();
 }
@@ -265,9 +294,18 @@ function makeNode(i) {
   node.dataset.id = i.id;
   node.dataset.asset = i.asset;
   let content;
-  if (i.type === "note") {
+  if (isCard(i)) {
+    content = el("canvas");
+    content.className = "file-card";
+  } else if (i.type === "note") {
     content = el("div");
-    content.className = "note";
+    if (isFrame(i)) {
+      node.classList.add("frame");
+      content.className = "note-frame";
+      node.frameTitle = el("span");
+      node.frameTitle.className = "frame-title";
+      node.append(node.frameTitle);
+    } else content.className = "note";
   } else if (i.type === "ink") {
     content = el("canvas");
     content.className = "drawing";
@@ -320,12 +358,11 @@ function makeNode(i) {
         content.requestVideoFrameCallback(onFrame);
       }
     }
-    content.onerror = () => {
-      if (!node.isConnected || node.querySelector(".failure")) return;
-      const fix = button("无法解码 · 用 FFmpeg 转换", () => send("convert", { asset: i.asset }));
-      fix.className = "failure";
-      node.append(fix);
-    };
+    content.addEventListener("error", () => {
+      if (!node.isConnected || nodes.get(i.id) !== node) return;
+      media.get(Number(node.dataset.asset)).failed = true;
+      render();
+    });
     if (!isGif) content.src = src(i);
   }
   node.prepend(content);
@@ -346,15 +383,27 @@ function place(i, node) {
     top: i.y - i.h / 2 + "px",
     width: i.w + "px",
     height: i.h + "px",
-    transform: "rotate(" + i.angle + "rad)",
+    // Keep fitted labels in the board's stacking context, separately from their backgrounds.
+    transform: hasMembers(i) ? "none" : "rotate(" + i.angle + "rad)",
   });
   const c = node.firstElementChild;
   c.style.transform = "scale(" + (i.flipX ? -1 : 1) + "," + (i.flipY ? -1 : 1) + ")";
   c.style.filter = i.gray ? "grayscale(1)" : "";
   c.style.opacity = i.opacity ?? 1;
   c.style.imageRendering = i.pixel ? "pixelated" : "auto";
+  node.classList.toggle("cropped", !!i.crop);
   c.style.clipPath = i.crop ? "inset(" + i.crop.map((x) => x * 100 + "%").join(" ") + ")" : "";
-  if (i.type === "note") {
+  if (isCard(i)) {
+    drawCard(c, i);
+  } else if (isFrame(i)) {
+    const title = node.frameTitle;
+    node.classList.toggle("fitted", hasMembers(i));
+    title.textContent = i.text;
+    title.title = i.text;
+    title.style.fontSize = frameTitleHeight(i) / 2 + "px";
+    title.style.opacity = c.style.opacity;
+    title.style.filter = c.style.filter;
+  } else if (i.type === "note") {
     c.textContent = i.text;
     c.style.color = i.color || "var(--text)";
     c.style.fontSize = (i.w / i.baseW) * 22 + "px";
@@ -363,9 +412,11 @@ function place(i, node) {
 function render() {
   $("home").hidden = !!items.length;
   const current = new Map(items.map((i) => [i.id, i]));
+  const highlighted = new Set(chosen().filter(isFrame).flatMap((i) => i.memberIds));
   for (const [id, node] of nodes) {
     const i = current.get(id);
-    if (!i || Number(node.dataset.asset) !== i.asset) {
+    if (!i || Number(node.dataset.asset) !== i.asset ||
+        isCard(i) !== node.firstElementChild.classList.contains("file-card")) {
       if (node.playback instanceof GifPlayer) node.playback.dispose();
       else node.playback?.pause();
       node.remove();
@@ -374,11 +425,17 @@ function render() {
   }
   items.forEach((i, index) => {
     const node = nodes.get(i.id) || makeNode(i);
-    node.style.zIndex = index + 1;
+    node.style.zIndex = hasMembers(i) ? "auto" : index + 1;
+    if (isFrame(i)) {
+      node.firstElementChild.style.zIndex = index + 1;
+      node.frameTitle.style.zIndex = items.length + index + 1;
+    }
     node.classList.toggle("selected", selection.has(i.id));
+    node.classList.toggle("frame-member", highlighted.has(i.id));
     node.classList.toggle("locked", !!i.locked);
     place(i, node);
   });
+  positionFrameTitles();
   const nextPlayer = nodes.get(single()?.id)?.playback || null;
   if (player !== nextPlayer) {
     if (player instanceof GifPlayer) {
@@ -419,8 +476,8 @@ function addAssets(list, position) {
       asset: a.id,
       x: left,
       y: top,
-      w: movies.has(a.ext) ? 640 : 400,
-      h: 360,
+      w: a.attachment ? cardWidth : movies.has(a.ext) ? 640 : 400,
+      h: a.attachment ? cardHeight : 360,
       angle: 0,
       name: a.name,
     };
@@ -443,7 +500,10 @@ function addAssets(list, position) {
           clearTimeout(timer);
           const w = c.videoWidth || c.naturalWidth || (gif(i) && c.width),
             h = c.videoHeight || c.naturalHeight || (gif(i) && c.height);
-          if (w && h) {
+          if (isAttachment(i)) {
+            i.w = cardWidth;
+            i.h = cardHeight;
+          } else if (w && h) {
             i.w = w;
             i.h = h;
           }
@@ -452,6 +512,7 @@ function addAssets(list, position) {
           resolve();
         };
         const timer = setTimeout(finish, 6000);
+        if (isAttachment(i)) return finish();
         c.addEventListener(video(i) ? "loadedmetadata" : "load", finish, { once: true });
         c.addEventListener("error", finish, { once: true });
       }),
@@ -595,7 +656,8 @@ document.onwheel = (e) => {
   zoom(point(e), Math.exp(-clamp(e.deltaY, -300, 300) * 0.0017));
 };
 document.onpointerdown = (e) => {
-  if (modal.open || !$("busy").hidden || e.target.closest(ui)) return;
+  const rightClickPlay = e.button === 2 && e.target.closest(".playmark");
+  if (modal.open || !$("busy").hidden || (e.target.closest(ui) && !rightClickPlay)) return;
   if ($("menus").children.length) {
     closeMenus();
     return;
@@ -635,9 +697,25 @@ document.onpointerdown = (e) => {
                 ? "flip"
                 : "move";
   }
-  const base = movable(),
+  let targets = movable();
+  // Expand only the drag targets. Editing or deleting a title still acts on the frame itself.
+  const groupFrames = ["move", "handle", "scale", "rotate", "flip"].includes(mode)
+    ? targets.filter(hasMembers)
+    : [];
+  if (groupFrames.length) {
+    const ids = new Set(groupFrames.flatMap((f) => f.memberIds));
+    targets = items.filter(
+      (i) => !i.locked && (selection.has(i.id) || ids.has(i.id)) && !hasMembers(i),
+    );
+  }
+  const frames = ["move", "handle", "scale", "rotate", "crop", "flip"].includes(mode)
+    ? linkedFrames(new Set(targets.map((i) => i.id)))
+    : new Map();
+  // A surrounding frame must not shift the pivot or be transformed twice.
+  const base = targets.filter((i) => !frames.has(i)),
     b = base.length ? bounds(base) : { x: 0, y: 0 };
-  const pivot = mode === "handle" ? [2 * b.x - x, 2 * b.y - y] : [b.x, b.y];
+  const anchor = mode === "handle" && hasMembers(i) ? i : b;
+  const pivot = mode === "handle" ? [2 * anchor.x - x, 2 * anchor.y - y] : [b.x, b.y];
   gesture = {
     mode,
     start,
@@ -648,6 +726,8 @@ document.onpointerdown = (e) => {
     cam: [...cam],
     before,
     base: structuredClone(base),
+    frames,
+    moveAnchor: mode === "move" && groupFrames.length ? [i.x, i.y] : null,
     pivot,
     i,
     shift: e.shiftKey,
@@ -671,23 +751,28 @@ function localPoint(i, x, y) {
 // Intersect the marquee and the cropped image on both rectangles' axes.
 // Equality counts as contact, including a corner or a zero-width drag.
 function touchesMarquee(i, cx, cy, rx, ry) {
+  // Inside a frame the marquee should select the contents, just like a pointer click.
+  if (hasMembers(i)) {
+    const h = frameTitleHeight(i);
+    const w = nodes.get(i.id).frameTitle.getBoundingClientRect().width / cam[2];
+    i = {
+      x: i.x - (i.w - w) / 2,
+      y: i.y - (i.h + h) / 2 - frameTitleOffset(i),
+      w, h, angle: 0,
+    };
+  } else if (isFrame(i)) {
+    const bottom = 1 - frameTitleHeight(i) / i.h;
+    i = { ...i, crop: [0, 0, bottom, 0] };
+  }
+  i = visibleRect(i);
   const c = Math.cos(i.angle),
     s = Math.sin(i.angle);
   const ac = Math.abs(c),
     as = Math.abs(s);
-  let w = i.w / 2,
+  const w = i.w / 2,
     h = i.h / 2,
     dx = cx - i.x,
     dy = cy - i.y;
-  if (i.crop) {
-    const [top, right, bottom, left] = i.crop;
-    const ox = (left - right) * w * (i.flipX ? -1 : 1);
-    const oy = (top - bottom) * h * (i.flipY ? -1 : 1);
-    dx -= c * ox - s * oy;
-    dy -= s * ox + c * oy;
-    w *= 1 - left - right;
-    h *= 1 - top - bottom;
-  }
   return (
     Math.abs(dx) <= rx + ac * w + as * h &&
     Math.abs(dy) <= ry + as * w + ac * h &&
@@ -773,6 +858,12 @@ document.onpointermove = (e) => {
     if (Math.abs(dx) > Math.abs(dy)) dy = 0;
     else dx = 0;
   }
+  // Snap once for a frame drag so that relative member positions stay intact.
+  if (prefs.snap && g.moveAnchor) {
+    const [ax, ay] = g.moveAnchor;
+    if (dx) dx = (Math.round((ax + dx / z) / 50) * 50 - ax) * z;
+    if (dy) dy = (Math.round((ay + dy / z) / 50) * 50 - ay) * z;
+  }
   const [cx, cy] = g.pivot;
   for (const old of g.base) {
     const i = byId(old.id);
@@ -781,7 +872,7 @@ document.onpointermove = (e) => {
       case "move":
         i.x = old.x + dx / z;
         i.y = old.y + dy / z;
-        if (prefs.snap) {
+        if (prefs.snap && !g.moveAnchor) {
           i.x = Math.round(i.x / 50) * 50;
           i.y = Math.round(i.y / 50) * 50;
         }
@@ -817,6 +908,7 @@ document.onpointermove = (e) => {
         i.flipY = !!old.flipY !== Math.abs(dy) >= Math.abs(dx);
         break;
       case "crop": {
+        if (isFrame(i)) break;
         const [x0, y0] = localPoint(old, g.x, g.y),
           [x1, y1] = localPoint(old, x, y);
         if (Math.abs(x0 - x1) > 0.01 && Math.abs(y0 - y1) > 0.01)
@@ -826,6 +918,11 @@ document.onpointermove = (e) => {
     }
     place(i, nodes.get(i.id));
   }
+  for (const [frame, members] of g.frames) {
+    fitFrame(frame, members);
+    place(frame, nodes.get(frame.id));
+  }
+  if (g.frames.size) positionFrameTitles();
   positionPlayer();
 };
 function endGesture(cancel = false) {
@@ -840,7 +937,11 @@ function endGesture(cancel = false) {
   }
   if (g.mode === "right") {
     send("endMove");
-    if (!g.moved && !cancel) menu(g.start);
+    if (!g.moved && !cancel) {
+      if ((g.i?.asset || isCard(g.i)) && !selection.has(g.i.id)) setSelection([g.i]);
+      // A grouped or multi-selected item still has its own original file.
+      menu(g.start, g.i?.asset);
+    }
     return;
   }
   if (cancel) {
@@ -900,21 +1001,162 @@ window.onblur = () => {
 document.ondblclick = (e) => {
   if (e.target === titlebar || e.target.closest(ui) || draw) return;
   const i = byId(Number(e.target.closest(".item")?.dataset.id));
-  if (i?.type === "note") note(i);
+  if (i?.type === "note") editNote(i);
+  else if (isCard(i)) activateCard(i);
   else if (i) focus([i]);
   else if (items.length) fit();
   else send("open");
 };
 window.onresize = view;
-function note(item) {
+function frameTitleHeight(i) {
+  if (hasMembers(i)) return Math.min(i.titleH, i.w / 4, i.h / 3);
+  return Math.min(i.h, (i.titleH * i.w) / i.baseW);
+}
+function frameTitleOffset(i) {
+  return nodes.get(i.id)?.titleOffset || 0;
+}
+function positionFrameTitles() {
+  // Nested frames can share a corner. Stack only their labels, outside the packed bounds.
+  const heights = new Map();
+  const frames = items.filter(hasMembers).sort((a, b) => a.memberIds.length - b.memberIds.length);
+  for (const f of frames) {
+    const key = Math.round((f.x - f.w / 2) * 1e5) + "," + Math.round((f.y - f.h / 2) * 1e5);
+    const node = nodes.get(f.id);
+    node.titleOffset = heights.get(key) || 0;
+    node.frameTitle.style.bottom = "calc(100% + " + node.titleOffset + "px)";
+    heights.set(key, node.titleOffset + frameTitleHeight(f));
+  }
+}
+function fitFrame(frame, members) {
+  const b = bounds(members.map(visibleRect));
+  // Frame geometry is exactly the union of the visible member rectangles.
+  frame.x = b.x;
+  frame.y = b.y;
+  frame.baseW = frame.w = b.w;
+  frame.baseH = frame.h = b.h;
+  frame.angle = 0;
+  delete frame.flipX;
+  delete frame.flipY;
+}
+function linkedFrames(changed, current = new Map(items.map((i) => [i.id, i]))) {
+  const result = new Map();
+  for (const frame of items) {
+    if (!isFrame(frame) || !frame.memberIds.some((id) => changed.has(id))) continue;
+    const members = frame.memberIds.map((id) => current.get(id)).filter((i) => i && !isFrame(i));
+    if (members.length !== frame.memberIds.length) frame.memberIds = members.map((i) => i.id);
+    if (members.length) result.set(frame, members);
+  }
+  return result;
+}
+function refitChangedFrames(previous, refitIds = []) {
+  if (!items.some(isFrame)) return;
+  const current = new Map(items.map((i) => [i.id, i]));
+  const changed = new Set(refitIds);
+  for (const old of previous) {
+    if (isFrame(old)) continue;
+    const i = current.get(old.id);
+    if (
+      !i ||
+      i.x !== old.x ||
+      i.y !== old.y ||
+      i.w !== old.w ||
+      i.h !== old.h ||
+      i.angle !== old.angle ||
+      i.flipX !== old.flipX ||
+      i.flipY !== old.flipY ||
+      JSON.stringify(i.crop) !== JSON.stringify(old.crop)
+    ) {
+      changed.add(old.id);
+    }
+  }
+  if (!changed.size) return;
+  for (const [frame, members] of linkedFrames(changed, current)) fitFrame(frame, members);
+}
+function restoreFrameMembers() {
+  // Older scenes only stored the rectangle. Infer containment once, before any edits.
+  const legacy = items.filter((i) => isFrame(i) && !Array.isArray(i.memberIds));
+  if (!legacy.length) return;
+  const candidates = items.filter((i) => !isFrame(i)).map((i) => [i.id, bounds([visibleRect(i)])]);
+  for (const frame of legacy) {
+    const box = bounds([frame]);
+    frame.memberIds = candidates
+      .filter(([, b]) => b.l >= box.l && b.r <= box.r && b.t >= box.t && b.b <= box.b)
+      .map(([id]) => id);
+  }
+}
+function addNote(position) {
+  const ids = new Set(chosen().flatMap((i) => (isFrame(i) ? i.memberIds : [i.id])));
+  const selected = items.filter((i) => !isFrame(i) && ids.has(i.id)),
+    z = cam[2];
+  const names = new Set(items.filter((i) => i.type === "note").map((i) => i.text));
+  let n = 1;
+  while (names.has("注释 " + n)) n++;
+  const frame = {
+    id: ++uid,
+    asset: 0,
+    type: "note",
+    frame: true,
+    text: "注释 " + n,
+    memberIds: selected.map((i) => i.id),
+    titleH: 32 / z,
+    angle: 0,
+  };
+  if (selected.length) {
+    fitFrame(frame, selected);
+  } else {
+    const width = Math.min(320, innerWidth - 32),
+      height = Math.min(200, innerHeight - 32);
+    frame.baseW = frame.w = width / z;
+    frame.baseH = frame.h = height / z;
+    [frame.x, frame.y] = toWorld([
+      clamp(position[0], width / 2 + 16, innerWidth - width / 2 - 16),
+      clamp(position[1], height / 2 + 16, innerHeight - height / 2 - 16),
+    ]);
+  }
+  edit(() => {
+    items.unshift(frame);
+    selection = new Set([frame.id]);
+  });
+  // A newly imported image may already fill the viewport, leaving its title offscreen.
+  const { x, y, w, h } = displayRect(frame);
+  const [sx, sy] = screen([x, y]);
+  if (
+    Math.min(sx, innerWidth - sx) < (w * z) / 2 + 6 ||
+    Math.min(sy, innerHeight - sy) < (h * z) / 2 + 6
+  ) {
+    focusMode = null;
+    fit([frame]);
+  }
+}
+function editNote(item) {
+  if (isFrame(item)) {
+    const input = el("input");
+    input.type = "text";
+    input.value = item.text;
+    function rename() {
+      const name = input.value.trim();
+      if (name) edit(() => (item.text = name));
+    }
+    dialog("注释名称", input, [["取消"], ["确定", rename]]);
+    input.select();
+    input.onkeydown = (e) => {
+      if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        e.stopPropagation();
+        modal.close();
+        rename();
+      }
+    };
+    return;
+  }
+  // Keep existing multiline text notes editable without converting them to frames.
   const area = el("textarea");
-  area.value = item?.text || "";
+  area.value = item.text;
   area.placeholder = "输入注释";
   function apply() {
     if (!area.value.trim()) return;
     edit(() => {
-      const [x, y] = toWorld(mouse),
-        text = area.value,
+      const text = area.value,
         lines = text.split("\n");
       const baseW = clamp(
         Math.max(
@@ -926,11 +1168,9 @@ function note(item) {
         780,
       );
       const rows = lines.reduce((n, s) => n + Math.max(1, Math.ceil((s.length * 22) / (baseW - 12))), 0);
-      const i = item || { id: ++uid, asset: 0, x, y, type: "note", angle: 0 };
-      const scale = item ? item.w / item.baseW : 1 / cam[2];
-      Object.assign(i, { text, baseW, w: baseW * scale, h: (rows * 29 + 14) * scale });
-      if (!item) items.push(i);
-      selection = new Set([i.id]);
+      const scale = item.w / item.baseW;
+      Object.assign(item, { text, baseW, w: baseW * scale, h: (rows * 29 + 14) * scale });
+      selection = new Set([item.id]);
     });
   }
   dialog("注释", area, [["取消"], ["确定", apply]]);
@@ -964,18 +1204,23 @@ function copy(cut = false) {
 function duplicate(list) {
   if (!list.length) return;
   edit(() => {
-    const groupIds = new Map();
+    const groupIds = new Map(),
+      ids = new Map(list.map((i) => [i.id, ++uid]));
+    function copyGroup(id) {
+      if (!groupIds.has(id)) groupIds.set(id, ++uid);
+      return groupIds.get(id);
+    }
     const placed = structuredClone(list).map((i) => {
-      i.id = ++uid;
+      i.id = ids.get(i.id);
+      if (isFrame(i)) i.memberIds = i.memberIds.filter((id) => ids.has(id)).map((id) => ids.get(id));
       i.x += 24 / cam[2];
       i.y += 24 / cam[2];
-      if (i.group) {
-        if (!groupIds.has(i.group)) groupIds.set(i.group, ++uid);
-        i.group = groupIds.get(i.group);
-      }
+      if (i.group) i.group = copyGroup(i.group);
+      if (i.innerGroups) i.innerGroups = i.innerGroups.map(copyGroup);
       return i;
     });
-    items.push(...placed);
+    items = framesFirst([...items, ...placed]);
+    for (const [frame, members] of linkedFrames(new Set(ids.values()))) fitFrame(frame, members);
     selection = new Set(placed.map((i) => i.id));
   });
 }
@@ -988,13 +1233,17 @@ async function pasteImage(file) {
   img.close();
   send("paste", { data: c.toDataURL().split(",")[1] });
 }
-async function paste() {
+let pastePosition, pasteFallback;
+function pasteFiles(position, fallback) {
+  pastePosition = position;
+  pasteFallback = fallback;
+  send("pasteFiles", { position });
+}
+async function paste(position) {
   try {
     for (const entry of await navigator.clipboard.read()) {
-      if (
-        entry.types.includes("text/plain") &&
-        (await (await entry.getType("text/plain")).text()) === clipboard.token
-      ) {
+      const text = entry.types.includes("text/plain") ? await (await entry.getType("text/plain")).text() : "";
+      if (clipboard.length && text === clipboard.token) {
         duplicate(clipboard);
         return;
       }
@@ -1003,24 +1252,38 @@ async function paste() {
         await pasteImage(await entry.getType(image));
         return;
       }
+      if (pasteText(text, position)) return;
     }
   } catch {}
   if (clipboard.length) duplicate(clipboard);
-  else toast("请复制图像，或将文件拖到画布");
+  else toast("请复制文件、网页链接或文字后粘贴");
 }
 document.onpaste = (e) => {
   if (modal.open || pending || !$("busy").hidden) return;
-  if (clipboard.length && e.clipboardData.getData("text/plain") === clipboard.token) {
+  const text = e.clipboardData.getData("text/plain") || e.clipboardData.getData("text/uri-list");
+  if (clipboard.length && text === clipboard.token) {
     duplicate(clipboard);
     return;
   }
   const file = e.clipboardData.files[0];
-  if (file?.type.startsWith("image/")) pasteImage(file);
-  else if (clipboard.length) duplicate(clipboard);
+  if (file) pasteFiles(mouse, file);
+  else if (!pasteText(text, mouse) && clipboard.length) duplicate(clipboard);
 };
+function drawFrameTitle(g, i) {
+  const title = getComputedStyle(nodes.get(i.id).frameTitle);
+  const h = frameTitleHeight(i),
+    fs = h / 2;
+  g.font = "600 " + fs + 'px "Microsoft YaHei UI", sans-serif';
+  const width = hasMembers(i) ? Math.min(i.w, g.measureText(i.text).width + fs * 1.5) : i.w;
+  g.fillStyle = title.backgroundColor;
+  g.fillRect(0, 0, width, h);
+  g.fillStyle = title.color;
+  g.textBaseline = "middle";
+  g.fillText(i.text, fs * 0.75, h / 2, i.w - fs * 1.5);
+}
 function flatten(list, limit, preview = false) {
   if (!list.length) return "";
-  const b = bounds(list),
+  const b = bounds(list.map(displayRect)),
     scale = Math.min(limit / Math.max(b.w, b.h), preview ? 1 : 2);
   const canvas = el("canvas");
   canvas.width = Math.max(1, Math.ceil(b.w * scale));
@@ -1047,7 +1310,15 @@ function flatten(list, limit, preview = false) {
     }
     g.globalAlpha = i.opacity ?? 1;
     if (i.gray || gray) g.filter = "grayscale(1)";
-    if (i.type === "note") {
+    if (isFrame(i)) {
+      const style = getComputedStyle(c);
+      g.fillStyle = style.backgroundColor;
+      g.fillRect(0, 0, i.w, i.h);
+      if (!hasMembers(i)) drawFrameTitle(g, i);
+      g.strokeStyle = style.color;
+      g.lineWidth = 1 / scale;
+      g.strokeRect(0, 0, i.w, i.h);
+    } else if (i.type === "note") {
       const fs = (22 * i.w) / i.baseW;
       g.fillStyle = i.color || "#dedede";
       g.font = fs + "px Microsoft YaHei";
@@ -1057,6 +1328,16 @@ function flatten(list, limit, preview = false) {
         g.drawImage(c, 0, 0, i.w, i.h);
       } catch {}
     }
+    g.restore();
+  }
+  // Fitted titles float over the content without moving it, as on the canvas.
+  for (const i of list) {
+    if (!hasMembers(i)) continue;
+    g.save();
+    g.globalAlpha = i.opacity ?? 1;
+    if (i.gray || gray) g.filter = "grayscale(1)";
+    g.translate(i.x - i.w / 2, i.y - i.h / 2 - frameTitleHeight(i) - frameTitleOffset(i));
+    drawFrameTitle(g, i);
     g.restore();
   }
   return preview ? canvas.toDataURL("image/jpeg", 0.8) : canvas.toDataURL("image/png");
@@ -1128,7 +1409,16 @@ window.receive = (msg) => {
       home(msg.recent);
       break;
     case "add":
+      pasteFallback = null;
       addAssets(msg.assets, msg.position);
+      break;
+    case "pasteContent":
+      if (pasteFallback) {
+        const file = pasteFallback;
+        pasteFallback = null;
+        if (file.type.startsWith("image/")) pasteImage(file).catch(() => toast("无法粘贴图像"));
+        else toast("请将文件拖到画布，或用 Ctrl + O 添加");
+      } else paste(pastePosition || mouse);
       break;
     case "request":
       request(msg.action);
@@ -1168,15 +1458,36 @@ window.receive = (msg) => {
           }
       });
       break;
-    case "layout":
-      edit(() => (items = msg.items));
-      if (msg.fit) fit(chosen().length ? chosen() : items);
+    case "layout": {
+      if (!msg.fit) {
+        edit(() => (items = msg.items));
+        break;
+      }
+      const arranged = new Set(msg.arranged);
+      if (!arranged.size) break;
+      const positions = new Map(msg.items.map((i) => [i.id, i]));
+      const targets = items.filter((i) => arranged.has(i.id));
+      edit(() => {
+        for (const item of targets) {
+          if (isFrame(item)) continue;
+          const position = positions.get(item.id);
+          item.x = position.x;
+          item.y = position.y;
+        }
+      }, arranged);
+      fit(targets);
       break;
+    }
     case "loaded":
       reset();
       msg.assets.forEach((a) => media.set(a.id, a));
-      items = msg.items;
-      uid = Math.max(0, ...items.map((i) => Math.max(i.id, i.group || 0)));
+      items = framesFirst(msg.items);
+      restoreFrameMembers();
+      // Recompute saved frames created with older padding rules before the first render.
+      for (const [frame, members] of linkedFrames(new Set(items.map((i) => i.id)))) {
+        fitFrame(frame, members);
+      }
+      uid = items.reduce((max, i) => Math.max(max, i.id, i.group || 0, ...(i.innerGroups || [])), 0);
       cam = msg.camera;
       saved = msg.pur ? "" : JSON.stringify(items);
       dirty = msg.pur;
@@ -1250,6 +1561,12 @@ const commands = {
   cut: ["剪切", "Ctrl+X"],
   duplicate: ["创建副本", "Ctrl+D"],
   note: ["注释", "Ctrl+N"],
+  files: ["添加文件…", "Ctrl+O"],
+  link: ["网页链接…", "Ctrl+Shift+K"],
+  text: ["文字说明…", "Ctrl+Shift+N"],
+  extract: ["另存附件…"],
+  editCard: ["编辑内容…"],
+  openWeb: ["打开网页"],
   draw: ["绘制", "Ctrl+Shift+D"],
   delete: ["删除", "Delete"],
   onTop: ["总在最前", "Ctrl+Shift+A"],
@@ -1348,7 +1665,7 @@ function palette() {
   dialog("命令面板", box, [["关闭"]]);
   search.focus();
 }
-function disabled(k) {
+function disabled(k, extractAsset = single()?.asset) {
   if (["undo", "redo", "last"].includes(k))
     return !(k === "undo" ? undo : k === "redo" ? redo : recent).length;
   if (["layers", "all", "fit", "export", "new", "pack", "byName", "byOrder"].includes(k))
@@ -1376,20 +1693,39 @@ function disabled(k) {
     return !selection.size;
   if (k === "mute") return !video(single());
   if (["play", "prevFrame", "nextFrame", "loop", "forward", "backward"].includes(k)) return !player;
-  if (k === "animate") return media.get(single()?.asset)?.ext !== "gif";
-  if (k === "convert") return !single()?.asset;
+  if (k === "animate") return !gif(single());
+  if (k === "convert") return !single()?.asset || media.get(single().asset)?.attachment;
+  if (k === "extract") return !extractAsset;
+  if (k === "editCard") return !["text", "link"].includes(single()?.type);
+  if (k === "openWeb") return single()?.type !== "link";
   return false;
 }
-function action(k) {
+function action(k, position = mouse, extractAsset = single()?.asset) {
   closeMenus();
   if (pending) {
     toast("正在读取媒体，请稍候");
     return;
   }
-  if (disabled(k) || !$("busy").hidden) return;
+  if (disabled(k, extractAsset) || !$("busy").hidden) return;
   const one = single(),
     list = movable();
   switch (k) {
+    case "files":
+      send(k, { position });
+      break;
+    case "extract":
+      send(k, { asset: extractAsset });
+      break;
+    case "link":
+    case "text":
+      editCard(k, position);
+      break;
+    case "editCard":
+      activateCard(one);
+      break;
+    case "openWeb":
+      send(k, { url: one.url });
+      break;
     case "open":
     case "images":
     case "video":
@@ -1407,7 +1743,7 @@ function action(k) {
       break;
     case "fitWindow": {
       if (windowLock || !selection.size) break;
-      const b = bounds(chosen());
+      const b = bounds(chosen().map(displayRect));
       cam = [b.x, b.y, cam[2]];
       view();
       send("fitWindow", { width: b.w * cam[2] + 16, height: b.h * cam[2] + 16 });
@@ -1440,7 +1776,8 @@ function action(k) {
     case "help":
       dialog(
         "帮助",
-        "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击或空格聚焦，Ctrl + 空格查看全图。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\nK 播放或暂停，逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\nCtrl + Shift + P 搜索命令。",
+        "Ctrl + O 添加任意文件，保存场景时一并打包。\n右键图片、视频、GIF 或文件卡片，选择「另存附件」保存原文件。\n双击附件卡片也可另存。单独拖入场景文件会打开场景。\nCtrl + V 粘贴网址或文字，双击卡片可编辑。\nCtrl + Shift + K 添加网页链接，右键链接可打开网页。\nCtrl + Shift + N 添加文字说明。\n\n" +
+        "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击图像或按空格聚焦，Ctrl + 空格查看全图。\nCtrl + N 添加底层注释框，自动框住所选内容。\n拖动标题可整组移动，双击标题或选中后按 Enter 改名。\n排列时先排组内素材，再按组排列，注释框自动调整大小。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\nK 播放或暂停，逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\nCtrl + Shift + P 搜索命令。",
         [["关闭"]],
       );
       break;
@@ -1455,13 +1792,13 @@ function action(k) {
       copy(k === "cut");
       break;
     case "paste":
-      paste();
+      pasteFiles(position);
       break;
     case "duplicate":
       duplicate(chosen());
       break;
     case "note":
-      note();
+      addNote(position);
       break;
     case "draw":
       draw = !draw;
@@ -1538,14 +1875,23 @@ function action(k) {
     case "back":
       edit(() => {
         const others = items.filter((i) => !selection.has(i.id));
-        items = k === "front" ? [...others, ...chosen()] : [...chosen(), ...others];
+        items = framesFirst(k === "front" ? [...others, ...chosen()] : [...chosen(), ...others]);
       });
       break;
     case "group":
     case "ungroup":
       edit(() => {
+        if (k === "group" && list[0]?.group && list.every((i) => i.group === list[0].group)) return;
         const id = k === "group" ? ++uid : 0;
-        for (const i of list) i.group = id;
+        for (const i of list) {
+          if (id) {
+            if (i.group) (i.innerGroups ??= []).push(i.group);
+            i.group = id;
+          } else {
+            i.group = i.innerGroups?.pop() || 0;
+            if (!i.innerGroups?.length) delete i.innerGroups;
+          }
+        }
       });
       break;
     case "lock":
@@ -1570,9 +1916,11 @@ function action(k) {
       break;
     case "gray":
     case "pixel":
+      edit(() => list.forEach((i) => (i[k] = !i[k])));
+      break;
     case "flipX":
     case "flipY":
-      edit(() => list.forEach((i) => (i[k] = !i[k])));
+      edit(() => list.filter((i) => !hasMembers(i)).forEach((i) => (i[k] = !i[k])));
       break;
     case "pack":
     case "byName":
@@ -1585,14 +1933,22 @@ function action(k) {
     case "width":
     case "height":
     case "size":
-    case "area":
+    case "area": {
+      const targets = chosen();
+      const arrange = ["pack", "byName", "byOrder"].includes(k);
+      let selected = [...selection];
+      if (!arrange && targets.length && targets.every(isFrame)) {
+        selected = targets.flatMap((frame) => frame.memberIds);
+        if (!selected.length) break; // An empty selection tells Rust to lay out the entire board.
+      }
       send("layout", {
         items,
-        selected: [...selection],
+        selected,
         action: k,
-        fit: ["pack", "byName", "byOrder"].includes(k),
+        fit: arrange,
       });
       break;
+    }
     case "prevFrame":
     case "nextFrame":
       frameStep(k === "prevFrame" ? -1 : 1);
@@ -1622,7 +1978,7 @@ $("tools").lastElementChild.onclick = () => action("draw");
 function closeMenus() {
   $("menus").replaceChildren();
 }
-function menu(pos) {
+function menu(pos, extractAsset = single()?.asset) {
   const root = [
     "help",
     "layers",
@@ -1633,6 +1989,7 @@ function menu(pos) {
     null,
     "copy",
     "paste",
+    ["添加", ["files", "link", "text"]],
     "note",
     "draw",
     null,
@@ -1680,12 +2037,19 @@ function menu(pos) {
       ],
     ],
     null,
-    ["保存", ["save", "as", null, "export", "exportSelected"]],
+    ["保存", ["save", "as", null, "export", "exportSelected", "extract"]],
     ["打开", ["open", "last", null, "images", "video"]],
     "new",
     null,
     "exit",
   ];
+  if (extractAsset) {
+    root.splice(9, 0, "extract");
+    if (single()?.asset === extractAsset && media.get(extractAsset)?.failed)
+      root.splice(10, 0, "convert");
+  }
+  if (single()?.type === "text") root.splice(9, 0, "editCard");
+  if (single()?.type === "link") root.splice(9, 0, "openWeb", "editCard");
   if (player) {
     const playback = ["play", "prevFrame", "nextFrame", "loop", "backward", "forward"];
     if (video(single())) playback.push("mute", "convert");
@@ -1718,11 +2082,11 @@ function menu(pos) {
       }
       const sub = Array.isArray(key),
         [label, hint] = sub ? [key[0], "›"] : commands[key];
-      const b = button(label, () => (sub ? expand() : action(key))),
+      const b = button(label, () => (sub ? expand() : action(key, pos, extractAsset))),
         s = el("span");
       s.textContent = (checked[key] ? "✓  " : "") + (hint || "");
       b.append(s);
-      b.disabled = !sub && disabled(key);
+      b.disabled = !sub && disabled(key, extractAsset);
       function expand() {
         while (menus.children.length > level + 1) menus.lastChild.remove();
         for (const child of m.children) child.classList.remove("active");
@@ -1774,7 +2138,12 @@ document.onkeydown = (e) => {
     return;
   }
   if (key === "enter" && single()?.type === "note") {
-    note(single());
+    editNote(single());
+    return;
+  }
+  if (key === "enter" && isCard(single())) {
+    e.preventDefault();
+    activateCard(single());
     return;
   }
   const name =

@@ -35,6 +35,7 @@ enum Msg {
     Saved(PathBuf),
     Failed(String),
     Converted(u64, Media),
+    Extracted,
     Exit,
 }
 const MOVIES: &[&str] = &[
@@ -49,13 +50,68 @@ fn send(web: &WebView, v: Value) {
 }
 fn picker() -> FileDialog {
     FileDialog::new()
-        .add_filter(
-            "所有支持的文件",
-            &[&["rboard", "pur"][..], IMAGES, MOVIES].concat(),
-        )
+        .add_filter("所有文件", &["*"])
         .add_filter("场景", &["rboard", "pur"])
         .add_filter("视频", MOVIES)
         .add_filter("图像", IMAGES)
+}
+fn web_url(text: &str) -> Result<url::Url> {
+    let url = url::Url::parse(text)?;
+    if !matches!(url.scheme(), "https" | "http")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("请输入有效的 HTTP 或 HTTPS 网页地址".into());
+    }
+    Ok(url)
+}
+fn open_web(text: &str) -> Result<()> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let address: Vec<_> = web_url(text)?.as_str().encode_utf16().chain([0]).collect();
+    // Only pass a canonical HTTP(S) URL to the default browser, with no command line.
+    let status = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            windows_sys::core::w!("open"),
+            address.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if status as isize <= 32 {
+        return Err("无法启动默认浏览器".into());
+    }
+    Ok(())
+}
+fn clipboard_files() -> Vec<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr::null_mut};
+    use windows_sys::Win32::{System::DataExchange::*, UI::Shell::DragQueryFileW};
+    const CF_HDROP: u32 = 15;
+    let mut paths = vec![];
+    // The clipboard owns the drop handle. Copy the paths while it remains open.
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return paths;
+        }
+        let h = GetClipboardData(CF_HDROP);
+        if !h.is_null() {
+            for i in 0..DragQueryFileW(h, u32::MAX, null_mut(), 0) {
+                let size = DragQueryFileW(h, i, null_mut(), 0);
+                if !(1..=32767).contains(&size) {
+                    continue;
+                }
+                let mut buf = vec![0; size as usize + 1];
+                if DragQueryFileW(h, i, buf.as_mut_ptr(), size + 1) == size {
+                    paths.push(PathBuf::from(OsString::from_wide(&buf[..size as usize])));
+                }
+            }
+        }
+        CloseClipboard();
+    }
+    paths
 }
 struct App {
     web: WebView,
@@ -115,7 +171,7 @@ impl App {
         });
     }
     fn add(&mut self, assets: Vec<Media>, position: Value) {
-        let infos: Vec<_> = assets.iter().map(|m| m.info.clone()).collect();
+        let infos: Vec<_> = assets.iter().map(Media::ui_info).collect();
         self.store
             .lock()
             .unwrap()
@@ -129,24 +185,24 @@ impl App {
         if self.busy {
             return Err("请等待当前操作完成".into());
         }
-        if let Some(board) = paths
-            .iter()
-            .find(|p| matches!(extension(p).as_str(), "rboard" | "pur"))
+        if let [board] = paths.as_slice()
+            && board.is_file()
+            && matches!(extension(board).as_str(), "rboard" | "pur")
         {
-            if paths.len() != 1 {
-                return Err("请单独打开一个场景".into());
-            }
             self.pending = vec![board.clone()];
             self.notify(json!({"event":"request","action":"load"}));
             return Ok(());
         }
+        self.attach(paths, position)
+    }
+    fn attach(&mut self, paths: Vec<PathBuf>, position: Value) -> Result<()> {
         let mut all = vec![];
         for p in paths {
             if p.is_dir() {
                 let mut sub: Vec<_> = fs::read_dir(p)?
                     .flatten()
                     .map(|e| e.path())
-                    .filter(|p| p.is_file() && mime(&extension(p)).is_some())
+                    .filter(|p| p.is_file())
                     .collect();
                 sub.sort();
                 all.extend(sub)
@@ -163,10 +219,10 @@ impl App {
             }
         }
         if assets.is_empty() {
-            return Err("未找到可读取的图像或视频".into());
+            return Err("未找到可读取的文件".into());
         }
         if count != assets.len() {
-            self.notify(json!({"event":"toast","text":format!("跳过 {} 个不支持的文件",count-assets.len())}))
+            self.notify(json!({"event":"toast","text":format!("跳过 {} 个无法读取的文件",count-assets.len())}))
         }
         self.add(assets, position);
         Ok(())
@@ -187,6 +243,66 @@ impl App {
             "dirty" => {
                 self.dirty = v["value"] == true;
                 self.title()
+            }
+            "files" => {
+                if let Some(paths) = FileDialog::new()
+                    .set_parent(&self.win)
+                    .set_title("添加文件")
+                    .add_filter("所有文件", &["*"])
+                    .pick_files()
+                {
+                    self.attach(paths, v["position"].clone())?;
+                }
+            }
+            "pasteFiles" => {
+                let paths = clipboard_files();
+                if paths.is_empty() {
+                    self.notify(json!({"event":"pasteContent"}));
+                } else {
+                    self.attach(paths, v["position"].clone())?;
+                }
+            }
+            "openWeb" => open_web(v["url"].as_str().ok_or("无效的网页链接")?)?,
+            "extract" => {
+                let id = v["asset"].as_u64().ok_or("找不到文件")?;
+                let src = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .cloned()
+                    .ok_or("找不到文件")?;
+                let name = Path::new(&src.info.name)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.contains([':', '\0']))
+                    .unwrap_or("附件");
+                // Imported scenes may label images without their format suffix.
+                let mut name = PathBuf::from(name);
+                let ext = &src.info.ext;
+                if mime(ext).is_some() && name.extension().is_none() {
+                    name.set_extension(ext);
+                }
+                if let Some(mut path) = FileDialog::new()
+                    .set_parent(&self.win)
+                    .set_title("另存附件")
+                    .set_file_name(name.to_string_lossy())
+                    .save_file()
+                {
+                    if mime(ext).is_some() && path.extension().is_none() {
+                        path.set_extension(ext);
+                        if path.exists() {
+                            return Err("同名文件已存在，请选择其他文件名或输入完整扩展名".into());
+                        }
+                    }
+                    if self.current.as_ref() == Some(&path) {
+                        return Err("请选择其他文件名，避免覆盖当前场景".into());
+                    }
+                    self.task("正在另存附件…", move || {
+                        src.extract(&path)?;
+                        Ok(Msg::Extracted)
+                    });
+                }
             }
             "open" | "images" | "video" => {
                 let dialog = match kind {
@@ -242,12 +358,14 @@ impl App {
             }
             "layout" => {
                 let mut items: Vec<scene::Item> = serde_json::from_value(v["items"].clone())?;
-                scene::layout(
+                let arranged = scene::layout(
                     &mut items,
                     &serde_json::from_value(v["selected"].clone())?,
                     v["action"].as_str().unwrap_or(""),
                 );
-                self.notify(json!({"event":"layout","items":items,"fit":v["fit"]}))
+                self.notify(
+                    json!({"event":"layout","items":items,"arranged":arranged,"fit":v["fit"]}),
+                )
             }
             "save" => {
                 let path = if v["as"] == true {
@@ -423,10 +541,11 @@ impl App {
                         i.asset = map[&i.asset]
                     }
                 }
-                let infos: Vec<_> = store.values().map(|m| m.info.clone()).collect();
+                let infos: Vec<_> = store.values().map(Media::ui_info).collect();
                 drop(store);
                 self.notify(json!({"event":"loaded","items":data.scene.items,"camera":data.scene.camera,"assets":infos,"pur":pur,"skipped":data.skipped}))
             }
+            Msg::Extracted => self.notify(json!({"event":"toast","text":"附件已另存"})),
             Msg::Saved(path) => {
                 self.current = Some(path.clone());
                 self.update_recent(path);
@@ -446,6 +565,9 @@ impl App {
     }
 }
 fn convert(src: Media, id: u64) -> Result<Media> {
+    if mime(&src.info.ext).is_none() {
+        return Err("仅支持转换图像或视频".into());
+    }
     let ffmpeg = env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .ok_or("找不到 FFmpeg")?

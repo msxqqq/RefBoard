@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "RefBoard"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "rfd",
@@ -13,6 +13,7 @@ dependencies = [
  "serde_json",
  "tao",
  "tempfile",
+ "url",
  "windows-sys 0.61.2",
  "wry",
 ]
