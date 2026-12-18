@@ -112,7 +112,10 @@ pub fn load(path: &Path) -> Result<Loaded> {
     // refuse an atomic replacement while the original archive is open.
     let mut backing = tempfile::tempfile()?;
     let data_start = offset;
-    std::io::copy(&mut f, &mut backing)?;
+    std::io::copy(
+        &mut std::io::BufReader::with_capacity(1024 * 1024, &mut f),
+        &mut backing,
+    )?;
     let file = Arc::new(Mutex::new(backing));
     let mut assets = Vec::new();
     let mut seen = HashSet::new();
@@ -156,8 +159,97 @@ fn transform(raw: &str) -> Option<[f64; 9]> {
     }
     Some(m)
 }
+fn import_pur_notes(conn: &rusqlite::Connection, items: &mut Vec<Item>) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    if !conn.table_exists(None, "items_notes")? {
+        return Ok(());
+    }
+    let mut notes = conn.prepare(
+        "SELECT i.id,i.parent,i.transform,coalesce(i.opacity,1),coalesce(i.locked,0),
+                coalesce(n.text,i.name,'')
+         FROM items_notes n JOIN items i ON i.id=n.id ORDER BY i.z",
+    )?;
+    let mut ancestor = conn.prepare("SELECT parent,transform FROM items WHERE id=?")?;
+    let mut rows = notes.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let Some(mut m) = row
+            .get::<_, Option<String>>(2)?
+            .as_deref()
+            .and_then(transform)
+        else {
+            continue;
+        };
+        // Qt child transforms are relative. Resolve their position without
+        // transferring the PureRef parent link into RefBoard membership.
+        let mut parent: Option<i64> = row.get(1)?;
+        let mut visited = HashSet::new();
+        while let Some(key) = parent.filter(|&k| k >= 0 && k != id && visited.insert(k)) {
+            let Some((next, raw)) = ancestor
+                .query_row([key], |r| {
+                    Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .optional()?
+            else {
+                break;
+            };
+            let Some(p) = raw.as_deref().and_then(transform) else {
+                break;
+            };
+            for j in [0, 3, 6] {
+                let (x, y) = (m[j], m[j + 1]);
+                m[j] = x * p[0] + y * p[3];
+                m[j + 1] = x * p[1] + y * p[4];
+            }
+            m[6] += p[6];
+            m[7] += p[7];
+            parent = next;
+        }
+        let (sx, sy) = (m[0].hypot(m[1]), m[3].hypot(m[4]));
+        let (w, h) = (320. * sx, 200. * sy);
+        if w <= 0. || h <= 0. || ![w, h, m[6], m[7]].iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        // The WebView extracts Qt rich text and measures the actual title
+        // before fitting the camera. An explicit [] disables legacy auto-grouping.
+        let props = json!({
+            "type":"note", "frame":true, "memberIds":[], "text":row.get::<_,String>(5)?,
+            "baseW":w,"baseH":h,"titleH":44.*sy,
+            "opacity":row.get::<_,f64>(3)?, "locked":row.get::<_,i64>(4)?!=0
+        });
+        items.push(Item {
+            id: u64::try_from(id)? + 1,
+            asset: 0,
+            x: m[6],
+            y: m[7],
+            w,
+            h,
+            angle: m[1].atan2(m[0]),
+            props: props.as_object().unwrap().clone(),
+        });
+    }
+    Ok(())
+}
+
 fn import_pur(path: &Path) -> Result<Loaded> {
-    let mut file = File::open(path)?;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+    // Permit atomic replacement but keep the open snapshot immutable. If an
+    // editor already holds a write handle, retain the copy-based fallback.
+    let mut file = match File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.raw_os_error() == Some(32) => {
+            let mut snapshot = tempfile::tempfile()?;
+            std::io::copy(&mut File::open(path)?, &mut snapshot)?;
+            snapshot.rewind()?;
+            snapshot
+        }
+        Err(e) => return Err(e.into()),
+    };
     let mut head = [0u8; 22];
     file.read_exact(&mut head)?;
     if !head.starts_with(b"\x00\x00\x00\x06\x002\x00.\x00") {
@@ -174,20 +266,55 @@ fn import_pur(path: &Path) -> Result<Loaded> {
     if !prefix.starts_with(b"SQLite format 3\0") {
         return Err("场景缺少 SQLite 数据".into());
     }
-    let mut tmp = NamedTempFile::new()?;
-    tmp.write_all(&prefix)?;
-    file.seek(SeekFrom::Start(prefix.len() as u64))?;
-    std::io::copy(&mut file.take(size - prefix.len() as u64), &mut tmp)?;
-    tmp.flush()?;
-    let temp = Arc::new(tmp.into_temp_path());
-    let conn = database(&temp)?;
+    // Identify an unchanged scene without reading every image blob on reopen.
+    // Include the SQLite change counter as well as the source file metadata.
+    let stamp = file.metadata()?.modified().ok().map(|modified| {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        (path, modified, total, &prefix[..prefix.len().min(100)]).hash(&mut h);
+        h.finish()
+    });
+    let db = Arc::new(crate::pur::PurFile::new(file, prefix, size));
+    let conn = db.connect()?;
     let count =
         usize::try_from(conn.query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0))?)?;
-    let mut q=conn.prepare("SELECT i.id,i.transform,i.opacity,i.locked,m.id,m.format,m.width,m.height,length(m.data),i.parent,i.name
-        FROM items i JOIN items_images a ON a.id=i.id JOIN images m ON m.id=a.image ORDER BY i.z")?;
-    let mut rows = q.query([])?;
     let mut items = vec![];
     let mut assets = vec![];
+    import_pur_notes(&conn, &mut items)?;
+    if conn.table_exists(None, "items_images")? && conn.table_exists(None, "images")? {
+        import_pur_images(&conn, &db, stamp, &mut items, &mut assets)?;
+    }
+    if items.is_empty() {
+        return Err("没有可导入的内嵌图像或注释".into());
+    }
+    let skipped = count.saturating_sub(items.len());
+    Ok(Loaded {
+        scene: Scene {
+            items,
+            camera: [0., 0., 1.],
+            preview: String::new(),
+        },
+        assets,
+        skipped,
+    })
+}
+
+fn import_pur_images(
+    conn: &rusqlite::Connection,
+    db: &Arc<crate::pur::PurFile>,
+    stamp: Option<u64>,
+    items: &mut Vec<Item>,
+    assets: &mut Vec<Media>,
+) -> Result<()> {
+    let mut q = conn.prepare(
+        "SELECT i.id, i.transform, i.opacity, i.locked, m.id, m.format,
+                m.width, m.height, length(m.data), i.name
+         FROM items i
+         JOIN items_images a ON a.id = i.id
+         JOIN images m ON m.id = a.image
+         ORDER BY i.z",
+    )?;
+    let mut rows = q.query([])?;
     let mut seen = HashSet::new();
     while let Some(row) = rows.next()? {
         let Some(m) = transform(&row.get::<_, String>(1)?) else {
@@ -207,7 +334,7 @@ fn import_pur(path: &Path) -> Result<Loaded> {
         }
         if seen.insert(asset) {
             let name = row
-                .get::<_, Option<String>>(10)?
+                .get::<_, Option<String>>(9)?
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("图像 {asset}.{ext}"));
             assets.push(Media {
@@ -217,7 +344,7 @@ fn import_pur(path: &Path) -> Result<Loaded> {
                     ext,
                     size,
                 },
-                source: Source::Database(temp.clone(), image),
+                source: Source::Database(db.clone(), image, stamp),
             })
         }
         let props = json!({"opacity":row.get::<_,f64>(2)?,"locked":row.get::<_,i64>(3)?!=0,
@@ -234,19 +361,7 @@ fn import_pur(path: &Path) -> Result<Loaded> {
             props: props.as_object().unwrap().clone(),
         });
     }
-    if items.is_empty() {
-        return Err("没有可导入的内嵌图像".into());
-    }
-    let skipped = count.saturating_sub(items.len());
-    Ok(Loaded {
-        scene: Scene {
-            items,
-            camera: [0., 0., 1.],
-            preview: String::new(),
-        },
-        assets,
-        skipped,
-    })
+    Ok(())
 }
 
 mod arrange;

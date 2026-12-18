@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 mod media;
 mod overlay;
+mod preview;
+mod pur;
 mod scene;
 #[cfg(test)]
 mod tests;
@@ -39,11 +41,13 @@ enum Msg {
     Exit,
 }
 const MOVIES: &[&str] = &[
-    "mp4", "webm", "mov", "m4v", "mkv", "avi", "wmv", "flv", "ogv",
+    "mp4", "webm", "mov", "m4v", "mkv", "avi", "wmv", "flv", "ogv", "mpg", "mpeg", "ts", "mts",
+    "m2ts", "m2v", "3gp", "3g2", "asf", "vob", "mxf", "rm", "rmvb", "f4v",
 ];
 const IMAGES: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "avif", "gif", "bmp", "svg", "ico", "jfif", "tif", "tiff", "tga",
-    "heif", "heic",
+    "heif", "heic", "psd", "jpe", "apng", "jxl", "jp2", "j2k", "dds", "exr", "hdr", "ppm", "pgm",
+    "pbm", "qoi", "pcx", "dng",
 ];
 fn send(web: &WebView, v: Value) {
     let _ = web.evaluate_script(&format!("window.receive({v})"));
@@ -113,7 +117,29 @@ fn clipboard_files() -> Vec<PathBuf> {
     }
     paths
 }
+// The asset IDs are reserved while input is blocked by the load operation.
+// Start the slow thumbnails here so the UI thread never waits on their setup.
+fn load_scene(path: PathBuf, mut next: u64) -> Result<Msg> {
+    let mut data = scene::load(&path)?;
+    let mut map = std::collections::HashMap::new();
+    for m in &mut data.assets {
+        next += 1;
+        map.insert(m.info.id, next);
+        m.info.id = next;
+    }
+    for item in &mut data.scene.items {
+        if item.asset != 0 {
+            item.asset = map[&item.asset];
+        }
+    }
+    preview::clear();
+    if extension(&path) == "pur" && data.scene.items.len() >= 32 {
+        preview::begin(&data.scene.items, &data.assets);
+    }
+    Ok(Msg::Loaded(path, data))
+}
 struct App {
+    startup: Option<thread::JoinHandle<Result<Msg>>>,
     web: WebView,
     win: Window,
     proxy: EventLoopProxy<Msg>,
@@ -234,11 +260,17 @@ impl App {
         }
         match kind {
             "ready" => {
-                self.home();
-                self.files(
-                    env::args_os().skip(1).map(PathBuf::from).collect(),
-                    Value::Null,
-                )?
+                if let Some(worker) = self.startup.take() {
+                    self.task("正在打开场景…", move || {
+                        worker.join().map_err(|_| "场景读取中断")?
+                    });
+                } else {
+                    self.home();
+                    self.files(
+                        env::args_os().skip(1).map(PathBuf::from).collect(),
+                        Value::Null,
+                    )?
+                }
             }
             "dirty" => {
                 self.dirty = v["value"] == true;
@@ -326,10 +358,8 @@ impl App {
             }
             "load" => {
                 if let Some(path) = self.pending.pop() {
-                    self.task("正在打开场景…", move || {
-                        let data = scene::load(&path)?;
-                        Ok(Msg::Loaded(path, data))
-                    });
+                    let next = self.next;
+                    self.task("正在打开场景…", move || load_scene(path, next));
                 }
             }
             "new" => {
@@ -337,6 +367,8 @@ impl App {
                 self.dirty = false;
                 self.title();
                 self.store.lock().unwrap().clear();
+                preview::clear();
+                preview::reset_tiles();
                 self.home()
             }
             "paste" => {
@@ -519,7 +551,7 @@ impl App {
             }
         }
         match msg {
-            Msg::Loaded(path, mut data) => {
+            Msg::Loaded(path, data) => {
                 let pur = extension(&path) == "pur";
                 self.current = if pur { None } else { Some(path.clone()) };
                 if !pur {
@@ -527,21 +559,34 @@ impl App {
                 }
                 self.dirty = pur;
                 self.title();
-                let mut map = std::collections::HashMap::new();
                 let mut store = self.store.lock().unwrap();
                 store.clear();
-                for mut m in data.assets {
-                    self.next += 1;
-                    map.insert(m.info.id, self.next);
-                    m.info.id = self.next;
-                    store.insert(self.next, m);
+                preview::reset_tiles();
+                for m in data.assets {
+                    self.next = self.next.max(m.info.id);
+                    store.insert(m.info.id, m);
                 }
-                for i in &mut data.scene.items {
-                    if i.asset != 0 {
-                        i.asset = map[&i.asset]
-                    }
-                }
-                let infos: Vec<_> = store.values().map(Media::ui_info).collect();
+                let tiled: std::collections::HashSet<_> = data
+                    .scene
+                    .items
+                    .iter()
+                    .filter(|i| {
+                        pur && i.props.get("baseW").and_then(Value::as_f64).unwrap_or(0.)
+                            * i.props.get("baseH").and_then(Value::as_f64).unwrap_or(0.)
+                            >= 16_000_000.
+                    })
+                    .map(|i| i.asset)
+                    .collect();
+                let infos: Vec<_> = store
+                    .values()
+                    .map(|m| {
+                        let mut info = m.ui_info();
+                        if tiled.contains(&m.info.id) && preview::reuse_tiles(m) {
+                            info["tileReady"] = true.into();
+                        }
+                        info
+                    })
+                    .collect();
                 drop(store);
                 self.notify(json!({"event":"loaded","items":data.scene.items,"camera":data.scene.camera,"assets":infos,"pur":pur,"skipped":data.skipped}))
             }
@@ -554,11 +599,16 @@ impl App {
                 self.notify(json!({"event":"saved"}));
             }
             Msg::Converted(old, m) => {
-                let info = m.info.clone();
-                self.store.lock().unwrap().insert(info.id, m);
+                let info = m.ui_info();
+                self.store.lock().unwrap().insert(m.info.id, m);
                 self.notify(json!({"event":"converted","old":old,"info":info}))
             }
-            Msg::Failed(s) => return Err(s.into()),
+            Msg::Failed(s) => {
+                if self.current.is_none() && self.store.lock().unwrap().is_empty() {
+                    self.home();
+                }
+                return Err(s.into());
+            }
             _ => (),
         }
         Ok(())
@@ -568,13 +618,7 @@ fn convert(src: Media, id: u64) -> Result<Media> {
     if mime(&src.info.ext).is_none() {
         return Err("仅支持转换图像或视频".into());
     }
-    let ffmpeg = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or("找不到 FFmpeg")?
-        .join("Microsoft/WinGet/Links/ffmpeg.exe");
-    if !ffmpeg.exists() {
-        return Err("播放此格式需要 WinGet 版 FFmpeg".into());
-    }
+    let ffmpeg = media::ffmpeg();
     let video = MOVIES.contains(&src.info.ext.as_str());
     let mut input = tempfile::Builder::new()
         .suffix(&format!(".{}", src.info.ext))
@@ -641,10 +685,22 @@ fn run() -> Result<()> {
     let dir =
         PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("本地数据目录不可用")?).join("RefBoard");
     fs::create_dir_all(&dir)?;
+    thread::spawn(preview::trim_cache);
     let recent = fs::read(dir.join("recent.json"))
         .ok()
         .and_then(|s| serde_json::from_slice(&s).ok())
         .unwrap_or_default();
+    // A double-click can start reading the scene while WebView2 initializes.
+    let mut args = env::args_os().skip(1);
+    let startup = match (args.next(), args.next()) {
+        (Some(path), None)
+            if matches!(extension(Path::new(&path)).as_str(), "pur" | "rboard")
+                && Path::new(&path).is_file() =>
+        {
+            Some(thread::spawn(move || load_scene(path.into(), 0)))
+        }
+        _ => None,
+    };
     let events = overlay::event_loop(EventLoopBuilder::<Msg>::with_user_event());
     let icon = |size| Icon::from_resource(101, Some(tao::dpi::PhysicalSize::new(size, size))).ok();
     let win = WindowBuilder::new()
@@ -701,6 +757,7 @@ fn run() -> Result<()> {
         .with_url("board://localhost/")
         .build(&win)?;
     let mut app = App {
+        startup,
         web,
         win,
         proxy: events.create_proxy(),

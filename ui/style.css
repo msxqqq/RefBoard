@@ -200,6 +200,7 @@ button:focus-visible {
 .item > img,
 .item > video,
 .item > .animation,
+.item > .pyramid,
 .item > .file-card,
 .item > .note,
 .item > .drawing {
@@ -207,6 +208,21 @@ button:focus-visible {
   width: 100%;
   height: 100%;
   pointer-events: none;
+}
+.pyramid {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+.pyramid:empty {
+  background: #242b34;
+}
+.pyramid img {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
 }
 .item > .note {
   white-space: pre-wrap;
@@ -240,13 +256,15 @@ button:focus-visible {
   display: block;
   width: 100%;
   height: 2em;
-  font: 600 1em/2 "Microsoft YaHei UI", sans-serif;
+  font:
+    600 1em/1.4 "Microsoft YaHei UI",
+    sans-serif;
   pointer-events: auto;
   cursor: move;
-  padding: 0 0.75em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  padding: 0.3em 0.75em;
+  white-space: pre;
+  overflow: visible;
+  font-kerning: none;
   color: #e6edf3;
   background: #161b22;
   box-shadow: inset 0 0 0 calc(1px * var(--inv)) #30363d;
@@ -273,6 +291,19 @@ button:focus-visible {
   content: "";
   outline: calc(1px * var(--inv)) solid var(--handle);
   pointer-events: none;
+}
+.item.frame.drop-target:after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2147483647;
+  pointer-events: none;
+  background: #58a6ff22;
+  outline: calc(2px * var(--inv)) solid #58a6ff;
+}
+.item.frame.drop-target .frame-title {
+  background: #1f6feb;
+  color: white;
 }
 .handle {
   position: absolute;
@@ -349,6 +380,42 @@ button:focus-visible {
 #player button {
   padding: 4px 6px;
   white-space: nowrap;
+}
+#speedControl {
+  position: relative;
+  flex: 0 0 52px;
+  font-variant-numeric: tabular-nums;
+}
+#speedControl button {
+  width: 100%;
+  padding: 0;
+  height: 26px;
+}
+#speed[aria-expanded="true"] {
+  background: var(--accent);
+  color: white;
+}
+#player:has(#speed[aria-expanded="true"]) {
+  z-index: 2;
+}
+.rates {
+  position: absolute;
+  width: 100%;
+  padding: 2px;
+  background: #222;
+  border: 1px solid #414141;
+  border-radius: 5px;
+  box-shadow: 0 3px 10px #0006;
+}
+#speedControl .rates button {
+  display: block;
+  height: var(--rate-height);
+}
+#ratesAbove {
+  bottom: calc(100% + 6px);
+}
+#ratesBelow {
+  top: calc(100% + 6px);
 }
 #player #prevFrame,
 #player #nextFrame,
@@ -526,7 +593,6 @@ button:focus-visible {
 #opacity:active::-webkit-slider-thumb {
   background: var(--accent);
 }
-#loop,
 #play {
   font-size: 15px;
 }

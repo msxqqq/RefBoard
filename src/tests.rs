@@ -2,6 +2,122 @@ use super::*;
 use wry::http::Request;
 
 #[test]
+fn pur_notes_only_preserve_text_and_resolve_nested_positions() -> Result<()> {
+    fn matrix(values: [f64; 9]) -> String {
+        [0, 0, 0, 80, 0]
+            .into_iter()
+            .chain(values.into_iter().flat_map(f64::to_be_bytes))
+            .map(char::from)
+            .collect()
+    }
+    let dir = tempfile::tempdir()?;
+    let database = dir.path().join("notes.db");
+    let path = dir.path().join("notes.pur");
+    {
+        let db = rusqlite::Connection::open(&database)?;
+        db.execute_batch(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY,parent INTEGER, transform BLOB,
+                z REAL, name TEXT, opacity REAL, locked INTEGER);
+             CREATE TABLE items_notes(id INTEGER PRIMARY KEY,text TEXT);
+             INSERT INTO items_notes VALUES (0,'说明 & <原文>'),(5,'第二行'),(8,NULL);",
+        )?;
+        let root = matrix([0., 2., 0., -2., 0., 0., 100., 200., 1.]);
+        let local = matrix([1., 0., 0., 0., 1., 0., 7., 9., 1.]);
+        db.execute(
+            "INSERT INTO items VALUES(0,-1,?1,0,NULL,1,0),
+                 (5,0,?2,1,NULL,0.75,1),(8,5,?2,2,'标题',1,0)",
+            [&root, &local],
+        )?;
+    }
+    let mut bytes = fs::read(database)?;
+    let size = bytes.len() as u64;
+    bytes.extend_from_within(..4096);
+    bytes[..4096].fill(0);
+    bytes[..10].copy_from_slice(b"\x00\x00\x00\x06\x002\x00.\x001");
+    bytes[14..22].copy_from_slice(&size.to_be_bytes());
+    fs::write(&path, &bytes)?;
+    let loaded = scene::load(&path)?;
+    assert!(loaded.assets.is_empty());
+    assert_eq!(loaded.skipped, 0);
+    let items = &loaded.scene.items;
+    assert_eq!(items.len(), 3);
+    for item in items {
+        assert_eq!(item.asset, 0);
+        assert_eq!(item.props["type"], "note");
+        assert_eq!(item.props["frame"], true);
+        assert_eq!(item.props["memberIds"], json!([]));
+        assert_eq!(item.angle, std::f64::consts::FRAC_PI_2);
+        assert_eq!(item.props["titleH"], 88.);
+    }
+    assert_eq!(items[0].props["text"], "说明 & <原文>");
+    assert_eq!(items[1].props["locked"], true);
+    assert_eq!(items[1].props["opacity"], 0.75);
+    assert_eq!((items[1].id, items[1].x, items[1].y), (6, 82., 214.));
+    assert_eq!(items[2].props["text"], "标题");
+    assert_eq!((items[2].x, items[2].y), (64., 228.));
+    assert_eq!(fs::read(path)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn pur_parallel_reads_preserve_embedded_bytes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("sample.pur");
+    let database = dir.path().join("original.db");
+    let original: Vec<u8> = (0..325_013u32)
+        .map(|n| (n.wrapping_mul(37) ^ (n >> 9)) as u8)
+        .collect();
+    {
+        let db = rusqlite::Connection::open(&database)?;
+        db.execute_batch(
+            "CREATE TABLE images(id INTEGER PRIMARY KEY,data BLOB);
+                          CREATE TABLE pad(v BLOB); INSERT INTO pad VALUES(zeroblob(8091));",
+        )?;
+        db.execute("INSERT INTO images VALUES(1,?)", [&original])?;
+    }
+    // Split in the middle of a SQLite page and a blob overflow chain.
+    let mut bytes = fs::read(&database)?;
+    let size = bytes.len();
+    let prefix = bytes[..17631].to_vec();
+    bytes[..prefix.len()].fill(0);
+    bytes.extend_from_slice(&prefix);
+    fs::write(&path, &bytes)?;
+    let db = Arc::new(pur::PurFile::new(
+        fs::File::open(&path)?,
+        prefix,
+        size as u64,
+    ));
+    let media = Media {
+        info: Info {
+            id: 1,
+            name: "sample.png".into(),
+            ext: "png".into(),
+            size: original.len() as u64,
+        },
+        source: Source::Database(db.clone(), 1, None),
+    };
+    assert!(db.connect()?.execute("DELETE FROM images", []).is_err());
+    thread::scope(|scope| {
+        for k in 0..8 {
+            let media = &media;
+            let original = &original;
+            scope.spawn(move || {
+                for offset in [k * 317, k * 20003, original.len() - 16384] {
+                    let mut buf = Vec::new();
+                    media.copy(offset as u64, 16384, &mut buf).unwrap();
+                    assert_eq!(buf, original[offset..offset + 16384]);
+                }
+            });
+        }
+    });
+    let out = dir.path().join("extracted.png");
+    media.extract(&out)?;
+    assert_eq!(fs::read(&out)?, original);
+    assert_eq!(fs::read(&path)?, bytes);
+    Ok(())
+}
+
+#[test]
 fn arbitrary_files_and_cards_survive_without_originals() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let board = dir.path().join("附件.rboard");

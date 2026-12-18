@@ -1,7 +1,8 @@
 "use strict";
 
 // Draw the same thumbnail for the board, the clipboard and PNG exports.
-const cardWidth = 320, cardHeight = 192;
+const cardWidth = 320,
+  cardHeight = 192;
 const isAttachment = (i) => {
   const a = media.get(i?.asset);
   return !!(a?.attachment || a?.failed);
@@ -27,7 +28,9 @@ function byteSize(n) {
   return Number(n.toFixed(unit ? 1 : 0)) + " " + ["B", "KB", "MB", "GB", "TB"][unit];
 }
 function drawCard(canvas, i) {
-  const file = media.get(i.asset), link = i.type === "link", text = i.type === "text";
+  const file = media.get(i.asset),
+    link = i.type === "link",
+    text = i.type === "text";
   const label = link ? "网页链接" : text ? "文字说明" : file.ext.toUpperCase() || "无扩展名";
   const title = text ? i.text : link ? i.name : file.name;
   const detail = link ? i.url : text ? "" : byteSize(file.size);
@@ -55,17 +58,23 @@ function drawCard(canvas, i) {
   g.strokeStyle = accent;
   g.lineCap = g.lineJoin = "round";
   g.lineWidth = 1.8;
-  g.stroke(new Path2D(link
-    ? "M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7L12 5 M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7L12 19"
-    : text ? "M3 5H21M3 12H21M3 19H15"
-    : "M5 2H14L20 8V22H5ZM14 2V8H20"));
+  g.stroke(
+    new Path2D(
+      link
+        ? "M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7L12 5 M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7L12 19"
+        : text
+          ? "M3 5H21M3 12H21M3 19H15"
+          : "M5 2H14L20 8V22H5ZM14 2V8H20",
+    ),
+  );
   g.restore();
   // Wrap long names, URLs and CJK text without splitting surrogate pairs.
   function lines(value, x, y, count, height, size, color, weight = 400) {
     g.font = weight + " " + size + 'px "Segoe UI", "Microsoft YaHei UI", sans-serif';
     g.fillStyle = color;
     const width = cardWidth - 20 - x;
-    let row = "", index = 0;
+    let row = "",
+      index = 0;
     for (const ch of value) {
       if (ch === "\r") continue;
       if (ch === "\n" || g.measureText(row + ch).width > width) {
@@ -96,12 +105,25 @@ function putCard(props, position, item) {
   edit(() => {
     if (item) Object.assign(item, props);
     else {
-      const z = cam[2], w = Math.min(cardWidth, innerWidth - 32, (innerHeight - 32) * cardWidth / cardHeight);
-      const h = w * cardHeight / cardWidth;
-      const [x, y] = toWorld([clamp(position[0], w/2+12, innerWidth-w/2-12),
-        clamp(position[1], h/2+12, innerHeight-h/2-12)]);
-      item = { id: ++uid, asset: 0, angle: 0, x, y, w: w/z, h: h/z,
-        baseW: cardWidth, baseH: cardHeight, ...props };
+      const z = cam[2],
+        w = Math.min(cardWidth, innerWidth - 32, ((innerHeight - 32) * cardWidth) / cardHeight);
+      const h = (w * cardHeight) / cardWidth;
+      const [x, y] = toWorld([
+        clamp(position[0], w / 2 + 12, innerWidth - w / 2 - 12),
+        clamp(position[1], h / 2 + 12, innerHeight - h / 2 - 12),
+      ]);
+      item = {
+        id: ++uid,
+        asset: 0,
+        angle: 0,
+        x,
+        y,
+        w: w / z,
+        h: h / z,
+        baseW: cardWidth,
+        baseH: cardHeight,
+        ...props,
+      };
       items.push(item);
     }
     selection = new Set([item.id]);
@@ -109,10 +131,12 @@ function putCard(props, position, item) {
 }
 function textCard(text) {
   const name = Array.from(text.trim().split("\n", 1)[0]).slice(0, 80).join("");
-  return {type: "text", text, name};
+  return { type: "text", text, name };
 }
 function editCard(type, position, item) {
-  const link = type === "link", box = el("div"), field = el(link ? "input" : "textarea");
+  const link = type === "link",
+    box = el("div"),
+    field = el(link ? "input" : "textarea");
   const title = el("input");
   if (link) {
     field.type = title.type = "text";
@@ -135,10 +159,11 @@ function editCard(type, position, item) {
       return;
     }
     modal.close();
-    const props = link ? {type, url: url.href, name: title.value.trim() || url.hostname}
+    const props = link
+      ? { type, url: url.href, name: title.value.trim() || url.hostname }
       : textCard(field.value);
     putCard(props, position, item);
-    if (open) send("openWeb", {url: url.href});
+    if (open) send("openWeb", { url: url.href });
   }
   field.oninput = () => field.setCustomValidity("");
   const buttons = [["取消"]];
@@ -155,13 +180,13 @@ function editCard(type, position, item) {
   field.focus();
 }
 function activateCard(i) {
-  if (isAttachment(i)) send("extract", {asset: i.asset});
+  if (isAttachment(i)) send("extract", { asset: i.asset });
   else editCard(i.type, null, i);
 }
 function pasteText(value, position) {
   if (!value?.trim()) return false;
   const url = webAddress(value);
-  if (url) putCard({type: "link", url: url.href, name: url.hostname}, position);
+  if (url) putCard({ type: "link", url: url.href, name: url.hostname }, position);
   else putCard(textCard(value), position);
   return true;
 }

@@ -1,5 +1,4 @@
 use crate::Result;
-use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -10,14 +9,13 @@ use std::{
     process::Command,
     sync::{Arc, Mutex},
 };
-use tempfile::TempPath;
 use wry::http::{Request, Response, header::*};
 
 #[derive(Clone)]
 pub enum Source {
     File(PathBuf, u64),
     Board(Arc<Mutex<File>>, u64),
-    Database(Arc<TempPath>, i64),
+    Database(Arc<crate::pur::PurFile>, i64, Option<u64>),
     Bytes(Arc<Vec<u8>>),
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -41,8 +39,8 @@ pub fn extension(path: &Path) -> String {
 }
 pub fn mime(ext: &str) -> Option<&'static str> {
     Some(match ext {
-        "png" => "image/png",
-        "jpg" | "jpeg" | "jfif" => "image/jpeg",
+        "png" | "apng" => "image/png",
+        "jpg" | "jpeg" | "jfif" | "jpe" => "image/jpeg",
         "webp" => "image/webp",
         "avif" => "image/avif",
         "bmp" => "image/bmp",
@@ -60,18 +58,49 @@ pub fn mime(ext: &str) -> Option<&'static str> {
         "tif" | "tiff" => "image/tiff",
         "heic" | "heif" => "image/heif",
         "tga" => "image/x-tga",
+        "psd" => "image/vnd.adobe.photoshop",
+        "mpg" | "mpeg" | "m2v" | "vob" => "video/mpeg",
+        "ts" | "mts" | "m2ts" => "video/mp2t",
+        "3gp" | "3g2" => "video/3gpp",
+        "f4v" => "video/mp4",
+        other if crate::MOVIES.contains(&other) || crate::IMAGES.contains(&other) => {
+            "application/octet-stream"
+        }
         _ => return None,
     })
-}
-pub fn database(path: &Path) -> Result<Connection> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
-    Ok(db)
 }
 impl Media {
     pub fn ui_info(&self) -> serde_json::Value {
         let mut value = serde_json::json!(self.info);
         value["attachment"] = (self.info.size == 0 || mime(&self.info.ext).is_none()).into();
+        let ext = self.info.ext.as_str();
+        if crate::MOVIES.contains(&ext) {
+            value["movie"] = true.into();
+        } else if crate::IMAGES.contains(&ext)
+            && !matches!(
+                ext,
+                "png"
+                    | "apng"
+                    | "jpg"
+                    | "jpeg"
+                    | "jpe"
+                    | "jfif"
+                    | "webp"
+                    | "avif"
+                    | "bmp"
+                    | "gif"
+                    | "svg"
+                    | "ico"
+            )
+        {
+            value["still"] = true.into();
+        }
+        if let Source::File(path, 0) = &self.source
+            && matches!(self.info.ext.as_str(), "png" | "jpg" | "jpeg" | "jfif")
+            && let Some(dims) = crate::preview::dimensions(path)
+        {
+            value["dimensions"] = serde_json::json!(dims);
+        }
         value
     }
     pub fn from_path(path: PathBuf, id: u64) -> Result<Self> {
@@ -125,8 +154,8 @@ impl Media {
                 out.write_all(&data[offset as usize..(offset + len) as usize])?;
                 len
             }
-            Source::Database(path, id) => {
-                let db = database(path)?;
+            Source::Database(scene, id, _) => {
+                let db = scene.connect()?;
                 let mut blob = db.blob_open("main", "images", "data", *id, true)?;
                 blob.seek(SeekFrom::Start(offset))?;
                 std::io::copy(&mut blob.take(len), &mut out)?
@@ -203,6 +232,14 @@ pub fn serve(request: Request<Vec<u8>>, store: &Store) -> Result<Response<Vec<u8
             "text/javascript; charset=utf-8",
             include_str!("../ui/board.js"),
         )),
+        "/frames.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("../ui/frames.js"),
+        )),
+        "/previews.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("../ui/previews.js"),
+        )),
         "/playback.js" => Some((
             "text/javascript; charset=utf-8",
             include_str!("../ui/playback.js"),
@@ -230,6 +267,24 @@ pub fn serve(request: Request<Vec<u8>>, store: &Store) -> Result<Response<Vec<u8
         .cloned()
         .ok_or("素材已失效")?;
     let info = &item.info;
+    if request.uri().query() == Some("still") {
+        let (mime, bytes) = crate::preview::still(&item)?;
+        return Ok(response
+            .header(CONTENT_TYPE, mime)
+            .header(CONTENT_LENGTH, bytes.len())
+            .body(bytes)?);
+    }
+    if let Some(spec) = request
+        .uri()
+        .query()
+        .and_then(|q| q.strip_prefix("preview="))
+    {
+        let bytes = crate::preview::render(&item, spec)?;
+        return Ok(response
+            .header(CONTENT_TYPE, "image/bmp")
+            .header(CONTENT_LENGTH, bytes.len())
+            .body(bytes)?);
+    }
     if request.uri().query() == Some("frames") && crate::MOVIES.contains(&info.ext.as_str()) {
         let times = video_frames(&item)?;
         return Ok(response
@@ -305,6 +360,14 @@ fn presentation_times(text: &str) -> Result<Vec<f64>> {
     times.dedup();
     Ok(times)
 }
+pub fn ffmpeg() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|dir| dir.join("Microsoft/WinGet/Links/ffmpeg.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("ffmpeg.exe"))
+}
+
 fn video_frames(item: &Media) -> Result<Vec<f64>> {
     let probe = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
