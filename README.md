@@ -63,7 +63,7 @@ RefBoard 是一款 Windows **参考素材管理软件**。你可以把图片、�
 
 **播放速度**　点击视频或 GIF 播放条右侧的倍速按钮，选择 0.25× 到 2× 中的一档。点开菜单或点击空白处都不会改变速度。默认循环播放，仍可在右键菜单中切换循环。
 
-按住鼠标中键拖动画布，滚轮缩放。扩展格式预览、媒体转码和视频逐帧定位需要 FFmpeg；如果同时安装了可用的 FFprobe，视频逐帧会优先使用它，否则自动用 FFmpeg 读取帧时间，即使 FFprobe 缺失或损坏也不会弹窗。可选安装命令为 `winget install --id Gyan.FFmpeg -e --scope user`，程序会在 `%LOCALAPPDATA%\Microsoft\WinGet\Links` 和系统 PATH 中查找工具。
+按住鼠标中键拖动画布，滚轮缩放。扩展格式预览、媒体转码和视频逐帧定位需要 FFmpeg；如果同时安装了可用的 FFprobe，视频逐帧会优先使用它，否则自动用 FFmpeg 读取帧时间，即使 FFprobe 缺失或损坏也不会弹窗。「用 FFmpeg 转换格式」会优先使用 libx264；如果当前 FFmpeg 是精简版、缺少 libx264，会自动改用 Windows Media Foundation 的 h264_mf 编码器（H.264 + AAC），两者都不可用时才会给出安装完整版 FFmpeg 的提示。可选安装命令为 `winget install --id Gyan.FFmpeg -e --scope user`，程序会在 `%LOCALAPPDATA%\Microsoft\WinGet\Links` 和系统 PATH 中查找工具；也可用环境变量 `REFBOARD_FFMPEG` 指定 FFmpeg 路径。
 
 ## 从源码构建
 

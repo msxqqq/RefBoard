@@ -1,6 +1,6 @@
-# RefBoard 性能优化与修复报告（v0.1.12）
+# RefBoard 性能优化与修复报告（v0.1.13）
 
-本次优化针对“同一画板内同时播放大量高清 GIF 与视频”时的卡顿、CPU/GPU 高占用和内存暴涨问题（基线 v0.1.11，随 v0.1.12 发布）。结论先说：在 6 核 i5-8400 + GTX 1060 3GB 上，30 个 1920×1080 / 24fps GIF 同时播放从 **2.7 fps 提升到 60 fps**，工作集从 **约 15.6 GB 降到约 0.47 GB**，GPU 从 **90% 降到约 26%**，CPU 从 **32.7% 降到约 12.7%**；30 GIF + 24 个 1080p H.264 视频混播从 **1.7 fps、视频丢帧 40%** 恢复到 **30 fps 视频正常播放、界面交互 59.4 fps、视频丢帧 1.5%**。完整原始报告与复现脚本保存在 `D:\UGit\RefBoard-bench`。
+本次优化针对“同一画板内同时播放大量高清 GIF 与视频”时的卡顿、CPU/GPU 高占用和内存暴涨问题（基线 v0.1.11，随 v0.1.13 发布）。结论先说：在 6 核 i5-8400 + GTX 1060 3GB 上，30 个 1920×1080 / 24fps GIF 同时播放从 **2.7 fps 提升到 60 fps**，工作集从 **约 15.6 GB 降到约 0.47 GB**，GPU 从 **90% 降到约 26%**，CPU 从 **32.7% 降到约 12.7%**；30 GIF + 24 个 1080p H.264 视频混播从 **1.7 fps、视频丢帧 40%** 恢复到 **30 fps 视频正常播放、界面交互 59.4 fps、视频丢帧 1.5%**。完整原始报告与复现脚本保存在 `D:\UGit\RefBoard-bench`。
 
 ## 0. 本次反馈修复（2026-12-19 上午）
 
@@ -9,6 +9,7 @@
 1. **视频逐帧失效 + 缺 DLL 弹窗**：根因是环境里的 `ffprobe.exe` 是缺少 `libavutil-60.dll` 等依赖的副本；应用改为“选中视频不立即探测、按 `,`/`.` 才首次调用”，于是此时触发系统缺 DLL 弹窗并失败。修复：启动时设置 `SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX`（子进程继承，不再弹系统对话框）；FFprobe 先用 `-version` 静默探测并缓存，失败自动跳过；逐帧时间戳新增 **FFmpeg `framecrc`** 快速回退（只需 FFmpeg，180 帧实测约 107 ms），以及 **`showinfo`** 次级回退；失败只以 toast 提示。已删除损坏的 FFprobe 副本。验证：无 FFprobe 时真实 App 选中视频→逐帧按需加载 180 帧、前进/后退各一帧成功、无弹窗；有有效 FFprobe（`REFBOARD_FFPROBE` 指向 Krita 自带版本）时快路径同样通过 `embedded_frame_index` 测试。
 2. **多选「统一尺寸」拉伸/压缩**：`scene::layout("size")` 原先把所有素材宽高直接设为第一个素材的宽高，忽略各自宽高比。现改为**等比缩放至第一个素材的宽高框内**（`scale = min(target_w / w, target_h / h)`），至少一边贴齐目标框，不改变宽高比；「统一宽度/高度/面积」原本就等比。验证：新单元测试 + 真实 App 用 300×100、100×300、200×200 三个不同比例素材执行统一尺寸 → 结果 300×100、33.33×100、100×100；`app-fixes-test.mjs` 4/4。
 3. **WebView2Loader.dll 打包进 exe**：新增 `vendor/webview2-com-sys`，内嵌官方 x64 `WebView2Loader.dll`，用 `GetProcAddress` 解析 5 个入口；首次使用释放到 `%LOCALAPPDATA%\RefBoard\Runtime\WebView2Loader-0.39.1.dll`（缓存按版本命名，加载前校验字节与内嵌数据一致，损坏时覆盖重写；若 exe 旁已有兼容 DLL 则优先使用）。最终 `RefBoard.exe` 导入表中**不再有 WebView2Loader.dll**，可单独复制运行；发布 zip 不再包含该 DLL。验证：只含单个 exe 的干净目录启动成功、自动释放 loader、WebView2/CDP、视频逐帧与 GIF 播放均正常；在运行时缓存中放入 10 字节损坏文件后再启动，能自动覆盖为正确 160,880 B loader 并正常通过视频 4/4。
+4. **FFmpeg 转换视频总是提示无法转换**：根因是本机 `ffmpeg.exe` 为精简构建（FDM 附带），只包含 `h264_mf` / `mpeg4` / `aac`，**没有 `libx264`**；而 `convert()` 硬编码了 `-c:v libx264 -preset veryfast`，FFmpeg 直接报 `Unrecognized option 'preset'`，应用又只显示通用错误。修复：转换前解析 `ffmpeg -encoders`，**优先 `libx264`，缺失时自动回退 Windows Media Foundation `h264_mf`**（`-rate_control quality -quality 80`，H.264 + AAC）；失败时把 FFmpeg 的最后一行错误带进提示；两种编码器都没有时明确提示安装完整版 FFmpeg；新增 `REFBOARD_FFMPEG` 路径覆盖便于测试。验证：同一台机器上真实 App 将 AVI 转成 1920×1080 / 6 s MP4 并在 WebView2 中正常播放；带音轨 AVI 转换输出 H.264 + AAC；`convert_and_stream` 集成测试在精简 FFmpeg 下通过。
 
 ## 1. 测试环境与压力语料
 
@@ -124,10 +125,11 @@
 - GIF poster 首帧：30 个真实 GIF 首帧共约 3.5 MB（旧每项固定 4 MiB，共约 120 MB）。
 - GIF 代理（gif-01，6.27 MB）：冷生成 1.49–1.98 s，热命中 0.148–0.323 ms，输出 140,817 B（44.5× 小）。
 - `?meta`：gif-01 358 B / 4.7 ms；30 个 GIF 合计 10.7 KB（原图 157.7 MB）；Rust 与 JS 时间线 30/30 一致。
-- Rust 单测：**52 passed / 0 failed / 5 ignored**（`cargo test --release --locked`；含 FFmpeg/FFprobe 的 ignored 项）；日志 `D:\UGit\RefBoard-bench\reports\fix1-test-final.log`。新增覆盖：`framecrc` 时间线解析、`showinfo` 回退解析、「统一尺寸」等比适配。
+- Rust 单测：**53 passed / 0 failed / 5 ignored**（`cargo test --release --locked`；含 FFmpeg/FFprobe 的 ignored 项）；日志 `D:\UGit\RefBoard-bench\reports\v013-test.log`。新增覆盖：`framecrc` 时间线解析、`showinfo` 回退解析、「统一尺寸」等比适配、转换编码器选择（libx264 优先 / h264_mf 回退）。
 - Edge 功能测试：`functional.mjs` **21/21 PASS**（代理起播、放大切回原图、缩小切回代理、暂停/逐帧/seek/倍速/循环、离屏与恢复、导出原分辨率、保存序列化、addAssets 尺寸）；结果 `reports/functional-results.json`。
 - 真实 App 功能测试：`app-functional.mjs` 在最终 exe 上 **10/10 PASS**（30 个 GIF 全部原生+360p 代理、0 decoder；暂停精确帧 1920×1080；逐帧 +1；seek 目标帧；取消选中回原生代理；放大到原图 1920×1080、缩回代理；离屏全部 inactive 且不改变 paused、无 decoder；fit 恢复；代理播放期间导出 PNG）；结果 `reports/app-functional-results.json`、截图 `reports/app-functional-screenshot.jpg`、导出样例 `reports/app-functional-export.png`。
 - 反馈修复回归：`app-fixes-test.mjs` 在无 FFprobe、仅含单个 exe 的干净目录中 **4/4 PASS**（24 视频场景：选中视频时时间线尚未加载→逐帧按需加载 180 帧；前进/后退各一帧；无 FFprobe/缺 DLL 报错；统一尺寸 300×100 目标下 100×300→33.33×100、200×200→100×100）。结果 `reports/app-fixes-results.json`、控制台 `reports/app-fixes-console.txt`。
+- FFmpeg 转换回归：`app-convert-test.mjs` 在真实 App 中打开含 AVI 的场景 → 「用 FFmpeg 转换格式」→ 得到 1920×1080、6 s 的 MP4 并在 WebView2 中播放（`currentTime` 正常推进）；带音轨的 AVI 经同样的 h264_mf 命令输出 H.264 + AAC。结果 `reports/app-convert-results.json`、控制台 `reports/app-convert-console.txt`、转换后截图 `reports/app-convert-after.jpg`。
 - GifPlayer Node 模拟单测 49/49；真实 Edge 3 GIF 冒烟通过（无 decoder/objectURL 泄漏、rAF≈60、`?meta` 优先、`?proxy=360` 未产生整段原图请求）。
 - 真实 App after 矩阵 7 场全部 exit 0，原始报告见 `D:\UGit\RefBoard-bench\reports\app-after-matrix.json`；视频 3 次复测与基线复测见上。
 - **打包验证：见 §6；最终 zip 解压后是“仅单个 exe + 文档”的目录，直接启动、视频逐帧、统一尺寸与 30 GIF 热代理播放均已验证。**
@@ -145,9 +147,9 @@
 
 ## 6. 交付与打包
 
-- 可执行文件：`D:\UGit\RefBoard\target\release\RefBoard.exe`（4,386,304 B，SHA-256 `15C7B4E321ACB7DABA9123C32A6E497E290156A46BF700903DA8723E8950A20A`）；**单文件，导入表已无 `WebView2Loader.dll`**。
+- 可执行文件：`D:\UGit\RefBoard\target\release\RefBoard.exe`（4,392,448 B，SHA-256 `92632FAD4ED4A49468CCBEEE69F08468416AC050C7787F3F4F9429554F03BD34`）；**单文件，导入表已无 `WebView2Loader.dll`**。
 - `WebView2Loader.dll` 不再单独分发：其 160,880 B 官方 x64 数据内嵌在 exe 中，并在首次运行时释放到 `%LOCALAPPDATA%\RefBoard\Runtime\WebView2Loader-0.39.1.dll`（实测该文件 SHA-256 `86545B66CDB0603BC26B626FB9AD610CB6E71F28D468F5EA66DF23B03DDA96D5`）；`build.rs` 不再复制 DLL。
-- 分发包：`D:\UGit\RefBoard\dist\RefBoard-v0.1.12-windows-x64.zip`，**仅含 `RefBoard.exe`、`README.md`、`PERFORMANCE.md`**；压缩包与可执行文件的 SHA-256 记录在同目录 `SHA256SUMS.txt`（并见最终交付消息）。
+- 分发包：`D:\UGit\RefBoard\dist\RefBoard-v0.1.13-windows-x64.zip`，**仅含 `RefBoard.exe`、`README.md`、`PERFORMANCE.md`**；压缩包与可执行文件的 SHA-256 记录在同目录 `SHA256SUMS.txt`（并见最终交付消息）。
 - 打包验证：新 zip 解压至仅含上述 3 个文件（无 DLL）的干净目录后直接启动：WebView2 正常创建、自动释放内嵌 loader、CDP 可连接；24 视频场景 `app-fixes-test` **4/4**、30 GIF 热代理场景 `app-functional` **10/10**。另在启动前仅含 `RefBoard.exe` 一个文件的 `single-exe-test` 目录完成相同 4/4 + 10/10 验证；结束后进程树均干净退出、无残留。
 
 ## 7. 如何复现
@@ -175,6 +177,6 @@ $node = "C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependenci
 
 - `ui/playback.js`：混合 GIF 播放、代理/原图自适应、`?meta` 时间线、精确控制状态机。
 - `ui/board.js`：离屏/窗口隐藏调度（带滞回）、视频 lazy ffprobe/rVFC、GIF 导出原图、GIF 尺寸与代理 retarget、播放视图状态。
-- `src/proxy.rs`（新增）：GIF 代理生成/缓存/并发控制/trim；`src/media.rs`：`?meta`、`?proxy=360`、共享句柄定位读、poster 增量读、FFprobe 验证与 FFmpeg 帧时间回退；`src/scene.rs`：零拷贝打开、可覆盖保存、统一尺寸等比适配；`src/preview.rs`：trim 代理；`src/tests.rs`：新测试；`src/main.rs`：`mod proxy`、调试/GPU 参数透传、关闭系统错误弹窗；`README.md`、`PERFORMANCE.md`、`.github/workflows/release.yml`。
+- `src/proxy.rs`（新增）：GIF 代理生成/缓存/并发控制/trim；`src/media.rs`：`?meta`、`?proxy=360`、共享句柄定位读、poster 增量读、FFprobe 验证与 FFmpeg 帧时间回退、`REFBOARD_FFMPEG` 覆盖；`src/scene.rs`：零拷贝打开、可覆盖保存、统一尺寸等比适配；`src/preview.rs`：trim 代理；`src/tests.rs`：新测试；`src/main.rs`：`mod proxy`、调试/GPU 参数透传、关闭系统错误弹窗、转换编码器探测与回退；`README.md`、`PERFORMANCE.md`、`.github/workflows/release.yml`。
 - `vendor/webview2-com-sys`（新增）：内嵌 WebView2Loader、运行时解析 5 个入口；`Cargo.toml` 新增 `[patch.crates-io]` 与 `Win32_System_Diagnostics_Debug` feature；`Cargo.lock` 仅把 `webview2-com-sys` 指向本地路径；`build.rs` 不再复制 `WebView2Loader.dll`。
 - 未改动 `ui/style.css`、`ui/playback.js`（本轮）；`Cargo.toml`/`Cargo.lock` 相比初版优化有上述最小改动。

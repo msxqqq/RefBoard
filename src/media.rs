@@ -564,6 +564,12 @@ fn presentation_times(text: &str) -> Result<Vec<f64>> {
     Ok(times)
 }
 pub fn ffmpeg() -> PathBuf {
+    if let Some(path) = std::env::var_os("REFBOARD_FFMPEG") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return path;
+        }
+    }
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .map(|dir| dir.join("Microsoft/WinGet/Links/ffmpeg.exe"))

@@ -282,6 +282,20 @@ fn web_cards_accept_only_web_addresses() {
     }
 }
 #[test]
+fn conversion_prefers_libx264_then_falls_back_to_media_foundation() {
+    let both = "Encoders:\n V..... libx264              libx264 H.264\n V..... h264_mf              H264 via MediaFoundation\n A..... aac                  AAC\n";
+    assert_eq!(pick_video_encoder(both), Some(VideoEncoder::LibX264));
+    let mf_only = "Encoders:\n V..... h264_mf              H264 via MediaFoundation\n V..... mpeg4                MPEG-4 part 2\n A..... aac                  AAC\n";
+    assert_eq!(
+        pick_video_encoder(mf_only),
+        Some(VideoEncoder::MediaFoundation)
+    );
+    let none =
+        "Encoders:\n V..... mpeg4                MPEG-4 part 2\n A..... aac                  AAC\n";
+    assert_eq!(pick_video_encoder(none), None);
+    assert!(!encoder_listed(none, "libx264"));
+}
+#[test]
 #[ignore = "Requires FFmpeg and a local clip"]
 fn convert_and_stream() -> Result<()> {
     let path = env::var_os("REFBOARD_TEST_MOVIE").ok_or("missing video")?;

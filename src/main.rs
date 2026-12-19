@@ -615,12 +615,63 @@ impl App {
         Ok(())
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoEncoder {
+    LibX264,
+    MediaFoundation,
+}
+fn encoder_listed(listing: &str, name: &str) -> bool {
+    listing
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(name))
+}
+fn pick_video_encoder(listing: &str) -> Option<VideoEncoder> {
+    if encoder_listed(listing, "libx264") {
+        Some(VideoEncoder::LibX264)
+    } else if encoder_listed(listing, "h264_mf") {
+        Some(VideoEncoder::MediaFoundation)
+    } else {
+        None
+    }
+}
+fn video_encoder(ffmpeg: &Path) -> Option<VideoEncoder> {
+    let output = Command::new(ffmpeg)
+        .creation_flags(0x08000000)
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    pick_video_encoder(&String::from_utf8_lossy(&output.stdout))
+}
+fn ffmpeg_failure_detail(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    line.chars().take(180).collect()
+}
 fn convert(src: Media, id: u64) -> Result<Media> {
     if mime(&src.info.ext).is_none() {
         return Err("仅支持转换图像或视频".into());
     }
     let ffmpeg = media::ffmpeg();
     let video = MOVIES.contains(&src.info.ext.as_str());
+    // A trimmed FFmpeg build may not include libx264 (for example the FDM
+    // build only ships Windows Media Foundation's h264_mf). Pick an encoder
+    // that actually exists instead of failing every conversion with a
+    // generic error.
+    let encoder = if video {
+        Some(video_encoder(&ffmpeg).ok_or(
+            "当前 FFmpeg 缺少 H.264 编码器（libx264 / h264_mf）。请安装完整版 FFmpeg，例如：winget install --id Gyan.FFmpeg -e --scope user",
+        )?)
+    } else {
+        None
+    };
     let mut input = tempfile::Builder::new()
         .suffix(&format!(".{}", src.info.ext))
         .tempfile()?;
@@ -643,17 +694,28 @@ fn convert(src: Media, id: u64) -> Result<Media> {
         ])
         .arg(input.path());
     if video {
+        cmd.args(["-map", "0:v:0", "-map", "0:a:0?"]);
+        match encoder {
+            Some(VideoEncoder::LibX264) => {
+                cmd.args([
+                    "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                ]);
+            }
+            Some(VideoEncoder::MediaFoundation) => {
+                cmd.args([
+                    "-c:v",
+                    "h264_mf",
+                    "-rate_control",
+                    "quality",
+                    "-quality",
+                    "80",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]);
+            }
+            None => {}
+        }
         cmd.args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0?",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-pix_fmt",
-            "yuv420p",
             "-vf",
             "pad=ceil(iw/2)*2:ceil(ih/2)*2",
             "-c:a",
@@ -664,8 +726,14 @@ fn convert(src: Media, id: u64) -> Result<Media> {
     } else {
         cmd.args(["-frames:v", "1"]);
     }
-    if !cmd.arg(out.path()).status()?.success() {
-        return Err("FFmpeg 无法转换这个文件".into());
+    let output = cmd.arg(out.path()).output()?;
+    if !output.status.success() {
+        let detail = ffmpeg_failure_detail(&output.stderr);
+        return Err(if detail.is_empty() {
+            "FFmpeg 无法转换这个文件".into()
+        } else {
+            format!("FFmpeg 无法转换这个文件：{detail}").into()
+        });
     }
     let size = out.as_file().metadata()?.len();
     let name = Path::new(&src.info.name)
