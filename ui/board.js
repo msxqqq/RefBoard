@@ -220,6 +220,26 @@ const chosen = () => items.filter((i) => selection.has(i.id));
 const movable = () => chosen().filter((i) => !i.locked);
 const single = () => (selection.size === 1 ? byId([...selection][0]) : null);
 const itemAt = (target) => byId(Number(target.closest?.(".item, .embed-head")?.dataset.id));
+function sourceAspect(i) {
+  if (!i) return 0;
+  if (i.type === "embed") {
+    if (i.embedW > 0 && i.embedH > 0) return i.embedW / i.embedH;
+    if (i.baseW > 0 && i.baseH > 0) return i.baseW / i.baseH;
+    return 0;
+  }
+  if (i.type || isAttachment(i)) return 0;
+  if (i.baseW > 0 && i.baseH > 0) return i.baseW / i.baseH;
+  const node = nodes.get(i.id),
+    content = node?.firstElementChild;
+  if (content?.tagName === "VIDEO" && content.videoWidth > 0 && content.videoHeight > 0)
+    return content.videoWidth / content.videoHeight;
+  if (content?.tagName === "IMG" && content.naturalWidth > 0 && content.naturalHeight > 0)
+    return content.naturalWidth / content.naturalHeight;
+  if (node?.playback?.width > 0 && node?.playback?.height > 0)
+    return node.playback.width / node.playback.height;
+  return 0;
+}
+const canResetAspect = (i) => !!i && i.w > 0 && i.h > 0 && sourceAspect(i) > 0;
 function stackSequence() {
   const known = new Set(items.map((i) => i.id));
   const seen = new Set();
@@ -675,16 +695,17 @@ function setEmbedSize(id, w, h) {
   const i = byId(id);
   if (!i || i.type !== "embed") return;
   if (i.embedW === w && i.embedH === h) return;
-  // Preserve the card's current scale factor (source pixel -> board units) so
-  // the whole card grows/shrinks with the external window while keeping its
-  // ratio and pixel density. A manual proportional resize updates this factor.
-  const k = i.embedW > 0 ? i.w / i.embedW : 1;
+  // Preserve the card's current scale factors (source pixel -> board units)
+  // per axis so the card grows/shrinks with the external window. This keeps
+  // both pixel density and a user's non-proportional resize of the card.
+  const sx = i.embedW > 0 ? i.w / i.embedW : 1;
+  const sy = i.embedH > 0 ? i.h / i.embedH : 1;
   i.embedW = w;
   i.embedH = h;
   i.baseW = w;
   i.baseH = h;
-  i.w = Math.max(1, w * k);
-  i.h = Math.max(1, h * k);
+  i.w = Math.max(1, w * sx);
+  i.h = Math.max(1, h * sy);
   for (const f of items) {
     if (!isFrame(f) || !f.memberIds?.includes(id)) continue;
     const members = f.memberIds.map(byId).filter(Boolean);
@@ -1059,7 +1080,7 @@ function makeNode(i) {
     head.title =
       (i.embedApp ? i.embedApp + " · " : "") +
       (i.embedTitle || "嵌入窗口") +
-      " · 直接嵌入（拖动标题移动，拖角等比缩放）";
+      " · 直接嵌入（拖动标题移动，拖角等比缩放；按住 Ctrl 拖角可非等比缩放）";
     const dot = el("span");
     dot.className = "embed-dot";
     const app = el("span");
@@ -1226,6 +1247,7 @@ function makeNode(i) {
   for (const dir of ["nw", "ne", "se", "sw"]) {
     const handle = el("i");
     handle.className = "handle " + dir;
+    handle.title = "拖动等比缩放；按住 Ctrl 拖动可非等比缩放";
     handle.style.left = dir.includes("e") ? "100%" : "0";
     handle.style.top = dir.includes("s") ? "100%" : "0";
     node.append(handle);
@@ -1662,7 +1684,8 @@ document.onpointerdown = (e) => {
   (playmarkDrag ? e.target.closest(".item") : e.target).setPointerCapture(e.pointerId);
   const before = snapshot();
   let i = itemAt(e.target),
-    mode;
+    mode,
+    onHandle = e.target.classList.contains("handle");
   if (e.target === titlebar && e.button === 0) mode = "titleMove";
   else if (e.button === 2) mode = "right";
   else if (e.button === 1 && e.ctrlKey && i && !isFrame(i) && !i.locked && !locked && !draw) {
@@ -1681,8 +1704,10 @@ document.onpointerdown = (e) => {
       raiseSelection();
       render();
     }
-    mode = e.target.classList.contains("handle")
-      ? "handle"
+    mode = onHandle
+      ? e.ctrlKey && !e.altKey && !e.shiftKey
+        ? "stretch"
+        : "handle"
       : keys.has("c")
         ? "crop"
         : e.ctrlKey && e.shiftKey && e.altKey
@@ -1698,7 +1723,7 @@ document.onpointerdown = (e) => {
   let targets = movable();
   if (mode === "regroup") targets = targets.filter((item) => !isFrame(item));
   // Expand only the drag targets. Editing or deleting a title still acts on the frame itself.
-  const groupFrames = ["move", "handle", "scale", "rotate", "flip"].includes(mode)
+  const groupFrames = ["move", "handle", "stretch", "scale", "rotate", "flip"].includes(mode)
     ? targets.filter(hasMembers)
     : [];
   if (groupFrames.length) {
@@ -1707,19 +1732,45 @@ document.onpointerdown = (e) => {
       (i) => !i.locked && (selection.has(i.id) || ids.has(i.id)) && !hasMembers(i),
     );
   }
-  const frames = ["move", "handle", "scale", "rotate", "crop", "flip"].includes(mode)
+  const frames = ["move", "handle", "stretch", "scale", "rotate", "crop", "flip"].includes(mode)
     ? linkedFrames(new Set(targets.map((i) => i.id)))
     : new Map();
   // A surrounding frame must not shift the pivot or be transformed twice.
   const base = targets.filter((i) => !frames.has(i)),
     b = base.length ? bounds(base) : { x: 0, y: 0 };
-  const anchor = mode === "handle" && hasMembers(i) ? i : b;
-  const pivot = mode === "handle" ? [2 * anchor.x - x, 2 * anchor.y - y] : [b.x, b.y];
+  const anchor = (mode === "handle" || mode === "stretch") && hasMembers(i) ? i : b;
+  // Non-proportional resize anchors the exact opposite corner: use the drawn
+  // handle's center rather than the initial pointer pixel, so the grabbed box
+  // follows the pointer delta exactly. The scaled axes are the item's own
+  // rotated axes for a single item, the frame axes for a frame block, and
+  // world axes for a multi-selection.
+  let handleCenter = null;
+  if (mode === "stretch") {
+    const hr = e.target.getBoundingClientRect();
+    handleCenter = toWorld([hr.left + hr.width / 2, hr.top + hr.height / 2]);
+  }
+  const pivot =
+    mode === "stretch" && handleCenter
+      ? [2 * anchor.x - handleCenter[0], 2 * anchor.y - handleCenter[1]]
+      : mode === "handle" || mode === "stretch"
+        ? [2 * anchor.x - x, 2 * anchor.y - y]
+        : [b.x, b.y];
+  const axisAngle =
+    mode === "stretch"
+      ? hasMembers(i)
+        ? i.angle
+        : base.length === 1
+          ? base[0].angle
+          : 0
+      : 0;
   gesture = {
     mode,
     start,
     x,
     y,
+    startWorld: [x, y],
+    handleCenter,
+    axisAngle,
     sx: e.screenX,
     sy: e.screenY,
     cam: [...cam],
@@ -1891,6 +1942,29 @@ document.onpointermove = (e) => {
         i.angle = old.angle + a;
         i.x = cx + (old.x - cx) * Math.cos(a) - (old.y - cy) * Math.sin(a);
         i.y = cy + (old.x - cx) * Math.sin(a) + (old.y - cy) * Math.cos(a);
+        break;
+      }
+      case "stretch": {
+        const ax = Math.cos(g.axisAngle),
+          ay = Math.sin(g.axisAngle);
+        const dxw = x - g.startWorld[0],
+          dyw = y - g.startWorld[1];
+        const hx = (g.handleCenter || g.startWorld)[0] - cx,
+          hy = (g.handleCenter || g.startWorld)[1] - cy;
+        const u0 = hx * ax + hy * ay,
+          v0 = -hx * ay + hy * ax;
+        const u = u0 + dxw * ax + dyw * ay,
+          v = v0 - dxw * ay + dyw * ax;
+        const sx = clamp(u / (Math.abs(u0) < 0.01 ? (u0 < 0 ? -0.01 : 0.01) : u0), 0.01, 100),
+          sy = clamp(v / (Math.abs(v0) < 0.01 ? (v0 < 0 ? -0.01 : 0.01) : v0), 0.01, 100);
+        const rx = old.x - cx,
+          ry = old.y - cy;
+        const lu = rx * ax + ry * ay,
+          lv = -rx * ay + ry * ax;
+        i.x = cx + lu * sx * ax - lv * sy * ay;
+        i.y = cy + lu * sx * ay + lv * sy * ax;
+        i.w = old.w * sx;
+        i.h = old.h * sy;
         break;
       }
       case "handle":
@@ -2707,6 +2781,7 @@ const commands = {
   height: ["统一高度", "Ctrl+Alt+←"],
   size: ["统一尺寸", "Ctrl+Alt+↑"],
   area: ["统一面积"],
+  resetAspect: ["重置图像比例"],
   save: ["保存", "Ctrl+S"],
   as: ["另存为…", "Ctrl+Shift+S"],
   export: ["导出场景…", "Ctrl+E"],
@@ -2791,6 +2866,7 @@ function disabled(k, extractAsset = single()?.asset) {
   if (k === "editCard") return !["text", "link"].includes(single()?.type);
   if (k === "openWeb") return single()?.type !== "link";
   if (k === "embedCapture" || k === "embedDirect") return single()?.type !== "embed";
+  if (k === "resetAspect") return !movable().some(canResetAspect);
   return false;
 }
 function action(k, position = mouse, extractAsset = single()?.asset) {
@@ -2895,7 +2971,7 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
       dialog(
         "帮助",
         "Ctrl + O 添加任意文件，保存场景时一并打包。\n右键图片、视频、GIF 或文件卡片，选择「另存附件」保存原文件。\n双击附件卡片也可另存。单独拖入场景文件会打开场景。\nCtrl + V 粘贴网址或文字，双击卡片可编辑。\nCtrl + Shift + K 添加网页链接，右键链接可打开网页。\nCtrl + Shift + N 添加文字说明。\nCtrl + Shift + W 打开「嵌入应用窗口…」；选中嵌入卡片后，Ctrl + Alt + D 改为直接放入窗口，Ctrl + Alt + C 改用实时画面。\n\n" +
-          "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击图像或按空格聚焦，Ctrl + 空格查看全图。\nCtrl + N 添加底层注释框，自动框住所选内容。\n拖动标题可整组移动，双击标题或选中后按 Enter 改名。\nCtrl + 中键拖入注释框可加入分组，拖到框外可移出。按 Esc 取消。\n排列时先排组内素材，再按组排列，注释框自动调整大小。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\n点击播放条右端的倍速，选择视频或 GIF 的播放速度。\nK 播放或暂停，逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\n右键图像或视频选择「用 FFmpeg 转换格式…」，选择目标格式并确认后开始转换。\nCtrl + Shift + P 搜索命令。",
+          "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击图像或按空格聚焦，Ctrl + 空格查看全图。\nCtrl + N 添加底层注释框，自动框住所选内容。\n拖动标题可整组移动，双击标题或选中后按 Enter 改名。\nCtrl + 中键拖入注释框可加入分组，拖到框外可移出。按 Esc 取消。\n排列时先排组内素材，再按组排列，注释框自动调整大小。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 Ctrl 拖动四角手柄可非等比缩放（鼠标需在手柄上；卡片内部仍是旋转）。\n图像 → 尺寸 → 重置图像比例可多选恢复源图宽高比（保持中心与面积）。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\n点击播放条右端的倍速，选择视频或 GIF 的播放速度。\nK 播放或暂停，逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\n右键图像或视频选择「用 FFmpeg 转换格式…」，选择目标格式并确认后开始转换。\nCtrl + Shift + P 搜索命令。",
         [["关闭"]],
       );
       break;
@@ -3076,6 +3152,26 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
       });
       break;
     }
+    case "resetAspect": {
+      let count = 0;
+      edit(() => {
+        for (const item of list) {
+          if (!canResetAspect(item)) continue;
+          // Keep the card's area and center; only restore the source aspect.
+          const ratio = sourceAspect(item);
+          if (!(ratio > 0)) continue;
+          const area = item.w * item.h;
+          const w = Math.sqrt(area * ratio);
+          const h = area / w;
+          if (Math.abs(w - item.w) < 0.01 && Math.abs(h - item.h) < 0.01) continue;
+          item.w = w;
+          item.h = h;
+          count++;
+        }
+      });
+      toast(count ? `已重置 ${count} 项图像比例` : "所选图像已是源图比例");
+      break;
+    }
     case "prevFrame":
     case "nextFrame":
       frameStep(k === "prevFrame" ? -1 : 1);
@@ -3160,7 +3256,7 @@ function menu(pos, extractAsset = single()?.asset) {
         ],
         ["排列", ["pack", "byName", "byOrder"]],
         ["对齐", ["left", "right", "top", "bottom", "stack"]],
-        ["统一", ["height", "width", "size", "area"]],
+        ["尺寸", ["height", "width", "size", "area", null, "resetAspect"]],
         "animate",
         "convert",
       ],
