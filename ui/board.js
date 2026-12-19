@@ -10,6 +10,11 @@ const world = $("world"),
   modal = $("modal");
 let items = [],
   selection = new Set(),
+  // Persistent bottom -> top order for raised cards. Missing ids append in
+  // items order, so newly added cards start on top. Kept separate from the
+  // document's items array so selecting a card neither reorders saved items
+  // nor creates undo history.
+  stackOrder = [],
   uid = 0,
   cam = [0, 0, 1],
   undo = [],
@@ -215,6 +220,69 @@ const chosen = () => items.filter((i) => selection.has(i.id));
 const movable = () => chosen().filter((i) => !i.locked);
 const single = () => (selection.size === 1 ? byId([...selection][0]) : null);
 const itemAt = (target) => byId(Number(target.closest?.(".item, .embed-head")?.dataset.id));
+function stackSequence() {
+  const known = new Set(items.map((i) => i.id));
+  const seen = new Set();
+  const raised = [];
+  for (const id of stackOrder) {
+    if (known.has(id) && !seen.has(id)) {
+      seen.add(id);
+      raised.push(id);
+    }
+  }
+  // New annotation frames start at the bottom (behind cards), matching the
+  // previous frames-first behaviour; other new cards start on top.
+  const newFrames = items.filter((i) => !seen.has(i.id) && isFrame(i)).map((i) => i.id);
+  const newCards = items.filter((i) => !seen.has(i.id) && !isFrame(i)).map((i) => i.id);
+  const sequence = [...newFrames, ...raised, ...newCards];
+  // A frame's own background must always stay behind its members. This can be
+  // violated after a frame is raised and a lower card is later dropped into it;
+  // move such members directly after their frame in the effective order.
+  for (const frame of items) {
+    if (!isFrame(frame) || !frame.memberIds?.length) continue;
+    let frameIndex = sequence.indexOf(frame.id);
+    if (frameIndex < 0) continue;
+    for (const memberId of frame.memberIds) {
+      const memberIndex = sequence.indexOf(memberId);
+      if (memberIndex < 0 || memberIndex > frameIndex) continue;
+      sequence.splice(memberIndex, 1);
+      frameIndex = sequence.indexOf(frame.id);
+      sequence.splice(frameIndex + 1, 0, memberId);
+    }
+  }
+  return sequence;
+}
+function raiseSelection() {
+  if (!selection.size) return;
+  // Raised items stay above other cards after deselection. A selected frame
+  // moves as a block: frame first, then other selected cards in click order,
+  // then the frame's members so the frame background never covers them.
+  const selectedItems = [...selection].map(byId).filter(Boolean);
+  if (!selectedItems.length) return;
+  const ordered = [];
+  const add = (item) => {
+    if (item && !ordered.some((x) => x.id === item.id)) ordered.push(item);
+  };
+  const frameMembers = new Set(
+    selectedItems.filter(isFrame).flatMap((frame) => frame.memberIds || []),
+  );
+  for (const i of selectedItems) {
+    if (isFrame(i)) add(i);
+    else if (!frameMembers.has(i.id)) add(i);
+  }
+  for (const frame of selectedItems.filter(isFrame)) {
+    for (const id of frame.memberIds || []) {
+      const member = byId(id);
+      if (member && !isFrame(member)) add(member);
+    }
+  }
+  const moveIds = new Set(ordered.map((i) => i.id));
+  const current = stackSequence();
+  const rest = current.filter((id) => !moveIds.has(id));
+  const next = [...rest, ...ordered.map((i) => i.id)];
+  if (next.length === current.length && next.every((id, index) => id === current[index])) return;
+  stackOrder = next;
+}
 const video = (i) => {
   const a = media.get(i?.asset);
   return !!(a?.movie && !a.still && !isAttachment(i));
@@ -401,7 +469,7 @@ function updateDirty() {
   }
 }
 function snapshot() {
-  return { items: structuredClone(items), ids: [...selection] };
+  return { items: structuredClone(items), ids: [...selection], stack: [...stackOrder] };
 }
 function record(before) {
   if (JSON.stringify(before.items) === JSON.stringify(items)) return;
@@ -423,13 +491,15 @@ function history(from, to) {
   const old = from.pop();
   items = old.items;
   selection = new Set(old.ids);
+  stackOrder = Array.isArray(old.stack) ? [...old.stack] : [];
   render();
   updateDirty();
 }
-function setSelection(list) {
+function setSelection(list, persistRaise = true) {
   const groups = new Set(list.map((i) => i.group).filter(Boolean));
   selection = new Set(list.map((i) => i.id));
   for (const i of items) if (groups.has(i.group)) selection.add(i.id);
+  if (persistRaise) raiseSelection();
   render();
 }
 function drawStroke(canvas, i) {
@@ -1226,10 +1296,12 @@ function render() {
       .flatMap((i) => i.memberIds),
   );
   // Stacking scheme inside #world (which is its own stacking context):
-  // base cards 1..n < selected cards < members of selected frames <
-  // direct-embed title bars < annotation frame titles. Ranks come from the
-  // selection's insertion order, so the most recently clicked card is on top.
+  // persistent card order 1..n < selected cards < members of selected frames
+  // < direct-embed title bars < annotation frame titles. The persistent order
+  // (stackOrder) keeps the last clicked card above after deselection; selected
+  // ranks come from the selection's insertion order, so the latest click wins.
   const n = items.length;
+  const baseRank = new Map(stackSequence().map((id, rank) => [id, rank]));
   const selectedRank = new Map([...selection].map((id, rank) => [id, rank]));
   const selectedBase = n * 10 + 1;
   const memberBase = n * 11 + 1;
@@ -1254,19 +1326,20 @@ function render() {
   items.forEach((i, index) => {
     const node = nodes.get(i.id) || makeNode(i);
     const rank = selectedRank.get(i.id);
+    const base = baseRank.get(i.id) ?? index;
     if (isFrame(i)) {
       node.style.zIndex = "auto";
       node.firstElementChild.style.zIndex =
-        rank === undefined ? index + 1 : selectedBase + rank;
-      node.frameTitle.style.zIndex = titleBase + index;
+        rank === undefined ? base + 1 : selectedBase + rank;
+      node.frameTitle.style.zIndex = titleBase + base;
     } else {
       node.style.zIndex = highlighted.has(i.id)
-        ? memberBase + index
+        ? memberBase + base
         : rank !== undefined
           ? selectedBase + rank
-          : index + 1;
+          : base + 1;
     }
-    if (node.embedHead) node.embedHead.style.zIndex = headBase + index;
+    if (node.embedHead) node.embedHead.style.zIndex = headBase + base;
     node.classList.toggle("selected", selection.has(i.id));
     node.classList.toggle("frame-member", highlighted.has(i.id));
     node.classList.toggle("locked", !!i.locked);
@@ -1605,6 +1678,7 @@ document.onpointerdown = (e) => {
       // Clicking a member of a multi-selection brings that card to the front.
       selection.delete(i.id);
       selection.add(i.id);
+      raiseSelection();
       render();
     }
     mode = e.target.classList.contains("handle")
@@ -1888,6 +1962,7 @@ function endGesture(cancel = false) {
   if (cancel) {
     items = g.before.items;
     selection = new Set(g.before.ids);
+    stackOrder = Array.isArray(g.before.stack) ? [...g.before.stack] : [];
     cam = g.cam;
     render();
     return;
@@ -1924,6 +1999,9 @@ function endGesture(cancel = false) {
   // A click isolates a clip after a batch import. A drag still moves the whole selection.
   if (!g.moved && g.mode === "move" && !g.shift && selection.size > 1 && (gif(g.i) || video(g.i)))
     setSelection([g.i]);
+  // Undoing a drag/transform should not also undo the layer raise that
+  // happened when the card was clicked at the start of the gesture.
+  g.before.stack = [...stackOrder];
   record(g.before);
   render();
 }
@@ -2280,7 +2358,10 @@ function save(as = false) {
     else savedItem.muted = c.muted;
     return savedItem;
   });
-  send("save", { as, scene: { items: data, camera: cam, preview: flatten(items, 224, true) } });
+  send("save", {
+    as,
+    scene: { items: data, camera: cam, preview: flatten(items, 224, true), layerOrder: stackSequence() },
+  });
 }
 function reset() {
   stopAllEmbeds();
@@ -2288,6 +2369,7 @@ function reset() {
   embedAnchor = null;
   items = [];
   selection.clear();
+  stackOrder = [];
   media.clear();
   clipboardSerial++;
   clipboardPending = false;
@@ -2485,6 +2567,7 @@ window.receive = (msg) => {
       reset();
       msg.assets.forEach((a) => media.set(a.id, a));
       items = framesFirst(msg.items);
+      stackOrder = Array.isArray(msg.layerOrder) ? msg.layerOrder : [];
       if (msg.pur) preparePurNotes(items);
       restoreFrameMembers();
       // Recompute saved frames created with older padding rules before the first render.
@@ -2547,7 +2630,7 @@ function settings() {
 }
 function layers() {
   const box = el("div");
-  for (const i of [...items].reverse()) {
+  for (const i of [...stackSequence()].reverse().map(byId).filter(Boolean)) {
     const b = button(i.text || i.name || media.get(i.asset)?.name || "绘制", () => {
       modal.close();
       setSelection([i]);
@@ -2569,7 +2652,7 @@ const commands = {
   duplicate: ["创建副本", "Ctrl+D"],
   note: ["注释", "Ctrl+N"],
   files: ["添加文件…", "Ctrl+O"],
-  embed: ["嵌入应用窗口…", "Ctrl+Alt+E"],
+  embed: ["嵌入应用窗口…", "Ctrl+Shift+W"],
   link: ["网页链接…", "Ctrl+Shift+K"],
   text: ["文字说明…", "Ctrl+Shift+N"],
   extract: ["另存附件…"],
@@ -2811,7 +2894,7 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
     case "help":
       dialog(
         "帮助",
-        "Ctrl + O 添加任意文件，保存场景时一并打包。\n右键图片、视频、GIF 或文件卡片，选择「另存附件」保存原文件。\n双击附件卡片也可另存。单独拖入场景文件会打开场景。\nCtrl + V 粘贴网址或文字，双击卡片可编辑。\nCtrl + Shift + K 添加网页链接，右键链接可打开网页。\nCtrl + Shift + N 添加文字说明。\nCtrl + Alt + E 打开「嵌入应用窗口…」；选中嵌入卡片后，Ctrl + Alt + D 改为直接放入窗口，Ctrl + Alt + C 改用实时画面。\n\n" +
+        "Ctrl + O 添加任意文件，保存场景时一并打包。\n右键图片、视频、GIF 或文件卡片，选择「另存附件」保存原文件。\n双击附件卡片也可另存。单独拖入场景文件会打开场景。\nCtrl + V 粘贴网址或文字，双击卡片可编辑。\nCtrl + Shift + K 添加网页链接，右键链接可打开网页。\nCtrl + Shift + N 添加文字说明。\nCtrl + Shift + W 打开「嵌入应用窗口…」；选中嵌入卡片后，Ctrl + Alt + D 改为直接放入窗口，Ctrl + Alt + C 改用实时画面。\n\n" +
           "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击图像或按空格聚焦，Ctrl + 空格查看全图。\nCtrl + N 添加底层注释框，自动框住所选内容。\n拖动标题可整组移动，双击标题或选中后按 Enter 改名。\nCtrl + 中键拖入注释框可加入分组，拖到框外可移出。按 Esc 取消。\n排列时先排组内素材，再按组排列，注释框自动调整大小。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\n点击播放条右端的倍速，选择视频或 GIF 的播放速度。\nK 播放或暂停，逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\n右键图像或视频选择「用 FFmpeg 转换格式…」，选择目标格式并确认后开始转换。\nCtrl + Shift + P 搜索命令。",
         [["关闭"]],
       );
@@ -2847,7 +2930,7 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
       if (draw) setSelection([]);
       break;
     case "all":
-      setSelection(items);
+      setSelection(items, false);
       break;
     case "delete":
       edit(() => {
@@ -2865,8 +2948,10 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
     case "previous":
     case "next": {
       if (!items.length) return;
-      const index = items.indexOf(one),
-        i = items[(index + (k === "next" ? 1 : -1) + items.length) % items.length];
+      const order = stackSequence().map(byId).filter(Boolean);
+      if (!order.length) return;
+      const index = order.indexOf(one),
+        i = order[(index + (k === "next" ? 1 : -1) + order.length) % order.length];
       setSelection([i]);
       fit([i]);
       break;
@@ -2916,6 +3001,7 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
     case "back":
       edit(() => {
         const others = items.filter((i) => !selection.has(i.id));
+        stackOrder = [];
         items = framesFirst(k === "front" ? [...others, ...chosen()] : [...chosen(), ...others]);
       });
       break;

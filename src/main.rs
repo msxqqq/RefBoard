@@ -734,7 +734,7 @@ impl App {
                     })
                     .collect();
                 drop(store);
-                self.notify(json!({"event":"loaded","items":data.scene.items,"camera":data.scene.camera,"assets":infos,"pur":pur,"skipped":data.skipped}))
+                self.notify(json!({"event":"loaded","items":data.scene.items,"camera":data.scene.camera,"layerOrder":data.scene.layer_order,"assets":infos,"pur":pur,"skipped":data.skipped}))
             }
             Msg::Extracted => self.notify(json!({"event":"toast","text":"附件已另存"})),
             Msg::Saved(path) => {

@@ -31,6 +31,9 @@ pub struct Scene {
     pub camera: [f64; 3],
     #[serde(default)]
     pub preview: String,
+    /// Persistent bottom-to-top card order saved by the UI. Older scenes omit it.
+    #[serde(rename = "layerOrder", default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_order: Vec<u64>,
 }
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -404,6 +407,7 @@ fn import_pur(path: &Path) -> Result<Loaded> {
             items,
             camera: [0., 0., 1.],
             preview: String::new(),
+            layer_order: Vec::new(),
         },
         assets,
         skipped,
