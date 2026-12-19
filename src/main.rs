@@ -444,8 +444,47 @@ impl App {
                     self.notify(json!({"event":"toast","text":"图像已导出"}))
                 }
             }
+            "convertFormats" => {
+                let id = v["asset"].as_u64().ok_or("找不到素材")?;
+                let src = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .cloned()
+                    .ok_or("找不到素材")?;
+                let kind = ConvertKind::of(&src.info.ext).ok_or("仅支持转换图像或视频")?;
+                let ffmpeg = media::ffmpeg();
+                let caps = ConvertCapabilities::probe(&ffmpeg);
+                let formats = caps
+                    .as_ref()
+                    .map(|caps| convert_formats(kind, caps))
+                    .unwrap_or_default();
+                let error = if caps.is_none() {
+                    Some(
+                        "未找到可用的 FFmpeg。请安装完整版 FFmpeg，例如：winget install --id Gyan.FFmpeg -e --scope user"
+                            .to_string(),
+                    )
+                } else if formats.is_empty() {
+                    Some("当前 FFmpeg 缺少可用的转换编码器，请安装完整版 FFmpeg 后重试".to_string())
+                } else {
+                    None
+                };
+                self.notify(json!({
+                    "event": "convertFormats",
+                    "asset": id,
+                    "name": src.info.name,
+                    "kind": kind.id(),
+                    "formats": formats.iter().map(ConvertFormat::json).collect::<Vec<_>>(),
+                    "error": error,
+                }));
+            }
             "convert" => {
                 let id = v["asset"].as_u64().ok_or("找不到素材")?;
+                let format = v["format"].as_str().unwrap_or("").to_string();
+                if format.is_empty() {
+                    return Err("请先选择目标格式".into());
+                }
                 let src = self
                     .store
                     .lock()
@@ -455,9 +494,11 @@ impl App {
                     .ok_or("找不到素材")?;
                 self.next += 1;
                 let next = self.next;
-                self.task("正在用 FFmpeg 转换媒体…", move || {
-                    Ok(Msg::Converted(id, convert(src, next)?))
-                })
+                let label = format.to_uppercase();
+                self.task(
+                    &format!("正在用 FFmpeg 转换为 {label}…"),
+                    move || Ok(Msg::Converted(id, convert(src, next, &format)?)),
+                )
             }
             "shiftWindow" => {
                 let origin = *self.drag_origin.get_or_insert(self.win.outer_position()?);
@@ -620,6 +661,57 @@ enum VideoEncoder {
     LibX264,
     MediaFoundation,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConvertKind {
+    Video,
+    Image,
+}
+impl ConvertKind {
+    fn of(ext: &str) -> Option<Self> {
+        if MOVIES.contains(&ext) {
+            Some(Self::Video)
+        } else if IMAGES.contains(&ext) {
+            Some(Self::Image)
+        } else {
+            None
+        }
+    }
+    fn id(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Image => "image",
+        }
+    }
+}
+#[derive(Clone, Debug, Default)]
+struct ConvertCapabilities {
+    encoders: String,
+    filters: String,
+}
+impl ConvertCapabilities {
+    fn probe(ffmpeg: &Path) -> Option<Self> {
+        let encoders = ffmpeg_listing(ffmpeg, "-encoders")?;
+        let filters = ffmpeg_listing(ffmpeg, "-filters").unwrap_or_default();
+        Some(Self { encoders, filters })
+    }
+    fn encoder(&self, name: &str) -> bool {
+        encoder_listed(&self.encoders, name)
+    }
+    fn filter(&self, name: &str) -> bool {
+        encoder_listed(&self.filters, name)
+    }
+}
+fn ffmpeg_listing(ffmpeg: &Path, flag: &str) -> Option<String> {
+    let output = Command::new(ffmpeg)
+        .creation_flags(0x08000000)
+        .args(["-hide_banner", flag])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
 fn encoder_listed(listing: &str, name: &str) -> bool {
     listing
         .lines()
@@ -634,16 +726,123 @@ fn pick_video_encoder(listing: &str) -> Option<VideoEncoder> {
         None
     }
 }
-fn video_encoder(ffmpeg: &Path) -> Option<VideoEncoder> {
-    let output = Command::new(ffmpeg)
-        .creation_flags(0x08000000)
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+#[derive(Clone, Debug)]
+struct ConvertFormat {
+    id: &'static str,
+    label: &'static str,
+    hint: String,
+    recommended: bool,
+}
+impl ConvertFormat {
+    fn new(
+        id: &'static str,
+        label: &'static str,
+        hint: impl Into<String>,
+        recommended: bool,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            hint: hint.into(),
+            recommended,
+        }
     }
-    pick_video_encoder(&String::from_utf8_lossy(&output.stdout))
+    fn json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "label": self.label,
+            "hint": self.hint,
+            "recommended": self.recommended,
+        })
+    }
+}
+fn webm_codec(caps: &ConvertCapabilities) -> Option<(&'static str, &'static str, &'static str)> {
+    if caps.encoder("libvpx-vp9") && caps.encoder("libopus") {
+        Some(("libvpx-vp9", "libopus", "VP9 + Opus"))
+    } else if caps.encoder("libvpx") && caps.encoder("libopus") {
+        Some(("libvpx", "libopus", "VP8 + Opus"))
+    } else if caps.encoder("libvpx") && caps.encoder("libvorbis") {
+        Some(("libvpx", "libvorbis", "VP8 + Vorbis"))
+    } else {
+        None
+    }
+}
+fn convert_formats(kind: ConvertKind, caps: &ConvertCapabilities) -> Vec<ConvertFormat> {
+    let mut formats = Vec::new();
+    match kind {
+        ConvertKind::Video => {
+            if pick_video_encoder(&caps.encoders).is_some() {
+                formats.push(ConvertFormat::new(
+                    "mp4",
+                    "MP4",
+                    "H.264 + AAC · 兼容性最好，可直接播放",
+                    true,
+                ));
+                formats.push(ConvertFormat::new(
+                    "mov",
+                    "MOV",
+                    "H.264 + AAC · QuickTime 容器",
+                    false,
+                ));
+                formats.push(ConvertFormat::new(
+                    "mkv",
+                    "MKV",
+                    "H.264 + AAC · Matroska 容器，适合外部播放器",
+                    false,
+                ));
+            }
+            if let Some((_, _, codecs)) = webm_codec(caps) {
+                formats.push(ConvertFormat::new(
+                    "webm",
+                    "WebM",
+                    format!("{codecs} · 适合网页，编码较慢"),
+                    false,
+                ));
+            }
+            if caps.encoder("gif")
+                && ["palettegen", "paletteuse", "fps", "scale"]
+                    .iter()
+                    .all(|filter| caps.filter(filter))
+            {
+                formats.push(ConvertFormat::new(
+                    "gif",
+                    "GIF 动图",
+                    "15 fps · 宽 ≤ 720 · 无声，长视频文件较大",
+                    false,
+                ));
+            }
+        }
+        ConvertKind::Image => {
+            if caps.encoder("png") {
+                formats.push(ConvertFormat::new("png", "PNG", "无损，支持透明", true));
+            }
+            if caps.encoder("mjpeg") {
+                formats.push(ConvertFormat::new(
+                    "jpg",
+                    "JPEG",
+                    "有损压缩，体积较小，不支持透明",
+                    false,
+                ));
+            }
+            if caps.encoder("bmp") {
+                formats.push(ConvertFormat::new(
+                    "bmp",
+                    "BMP",
+                    "无压缩位图，体积较大",
+                    false,
+                ));
+            }
+            if caps.encoder("libwebp") {
+                formats.push(ConvertFormat::new(
+                    "webp",
+                    "WebP",
+                    "高压缩，支持透明",
+                    false,
+                ));
+            }
+        }
+    }
+    formats
 }
 fn ffmpeg_failure_detail(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
@@ -655,29 +854,26 @@ fn ffmpeg_failure_detail(stderr: &[u8]) -> String {
         .trim();
     line.chars().take(180).collect()
 }
-fn convert(src: Media, id: u64) -> Result<Media> {
-    if mime(&src.info.ext).is_none() {
-        return Err("仅支持转换图像或视频".into());
-    }
+fn convert(src: Media, id: u64, format: &str) -> Result<Media> {
     let ffmpeg = media::ffmpeg();
-    let video = MOVIES.contains(&src.info.ext.as_str());
+    let kind = ConvertKind::of(&src.info.ext).ok_or("仅支持转换图像或视频")?;
     // A trimmed FFmpeg build may not include libx264 (for example the FDM
-    // build only ships Windows Media Foundation's h264_mf). Pick an encoder
-    // that actually exists instead of failing every conversion with a
-    // generic error.
-    let encoder = if video {
-        Some(video_encoder(&ffmpeg).ok_or(
-            "当前 FFmpeg 缺少 H.264 编码器（libx264 / h264_mf）。请安装完整版 FFmpeg，例如：winget install --id Gyan.FFmpeg -e --scope user",
-        )?)
-    } else {
-        None
-    };
+    // build only ships Windows Media Foundation's h264_mf and a few image
+    // codecs). Show only formats this FFmpeg can actually encode, and pick
+    // an available H.264 encoder rather than failing with a generic error.
+    let caps = ConvertCapabilities::probe(&ffmpeg).ok_or(
+        "未找到可用的 FFmpeg。请安装完整版 FFmpeg，例如：winget install --id Gyan.FFmpeg -e --scope user",
+    )?;
+    let formats = convert_formats(kind, &caps);
+    if !formats.iter().any(|f| f.id == format) {
+        return Err(format!("当前 FFmpeg 不支持转换为 {format}").into());
+    }
     let mut input = tempfile::Builder::new()
         .suffix(&format!(".{}", src.info.ext))
         .tempfile()?;
     src.copy(0, src.info.size, &mut input)?;
     input.flush()?;
-    let ext = if video { "mp4" } else { "png" };
+    let ext = format;
     let out = tempfile::Builder::new()
         .suffix(&format!(".{ext}"))
         .tempfile()?;
@@ -693,38 +889,138 @@ fn convert(src: Media, id: u64) -> Result<Media> {
             "-i",
         ])
         .arg(input.path());
-    if video {
-        cmd.args(["-map", "0:v:0", "-map", "0:a:0?"]);
-        match encoder {
-            Some(VideoEncoder::LibX264) => {
-                cmd.args([
-                    "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                ]);
+    match (kind, format) {
+        (ConvertKind::Video, "mp4" | "mov" | "mkv") => {
+            cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-c:v"]);
+            match pick_video_encoder(&caps.encoders) {
+                Some(VideoEncoder::LibX264) => {
+                    cmd.args(["libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"]);
+                }
+                Some(VideoEncoder::MediaFoundation) => {
+                    cmd.args([
+                        "h264_mf",
+                        "-rate_control",
+                        "quality",
+                        "-quality",
+                        "80",
+                        "-pix_fmt",
+                        "yuv420p",
+                    ]);
+                }
+                None => return Err("当前 FFmpeg 缺少 H.264 编码器".into()),
             }
-            Some(VideoEncoder::MediaFoundation) => {
-                cmd.args([
-                    "-c:v",
-                    "h264_mf",
-                    "-rate_control",
-                    "quality",
-                    "-quality",
-                    "80",
-                    "-pix_fmt",
-                    "yuv420p",
-                ]);
-            }
-            None => {}
+            cmd.args([
+                "-vf",
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+            ]);
+            match format {
+                "mp4" => cmd.args(["-movflags", "+faststart"]),
+                "mov" => cmd.args(["-movflags", "+faststart", "-f", "mov"]),
+                _ => cmd.args(["-f", "matroska"]),
+            };
         }
-        cmd.args([
-            "-vf",
-            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-            "-c:a",
-            "aac",
-            "-movflags",
-            "+faststart",
-        ]);
-    } else {
-        cmd.args(["-frames:v", "1"]);
+        (ConvertKind::Video, "webm") => {
+            let (video_codec, audio_codec, _) =
+                webm_codec(&caps).ok_or("当前 FFmpeg 缺少 WebM 编码器")?;
+            cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-c:v", video_codec]);
+            if video_codec == "libvpx-vp9" {
+                cmd.args([
+                    "-b:v",
+                    "0",
+                    "-crf",
+                    "32",
+                    "-row-mt",
+                    "1",
+                    "-deadline",
+                    "good",
+                    "-cpu-used",
+                    "2",
+                ]);
+            } else {
+                cmd.args([
+                    "-b:v",
+                    "4M",
+                    "-crf",
+                    "30",
+                    "-deadline",
+                    "good",
+                    "-cpu-used",
+                    "2",
+                ]);
+            }
+            cmd.args([
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-c:a",
+                audio_codec,
+                "-b:a",
+                "128k",
+                "-f",
+                "webm",
+            ]);
+        }
+        (ConvertKind::Video, "gif") => {
+            cmd.args([
+                "-map",
+                "0:v:0",
+                "-an",
+                "-sn",
+                "-vf",
+                "fps=15,scale='min(720,iw)':-2:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle",
+                "-loop",
+                "0",
+                "-f",
+                "gif",
+            ]);
+        }
+        (ConvertKind::Image, "png") => {
+            cmd.args(["-frames:v", "1", "-an", "-sn", "-c:v", "png"]);
+        }
+        (ConvertKind::Image, "jpg") => {
+            cmd.args([
+                "-frames:v",
+                "1",
+                "-an",
+                "-sn",
+                "-c:v",
+                "mjpeg",
+                "-q:v",
+                "2",
+                "-pix_fmt",
+                "yuvj420p",
+            ]);
+        }
+        (ConvertKind::Image, "bmp") => {
+            cmd.args([
+                "-frames:v",
+                "1",
+                "-an",
+                "-sn",
+                "-c:v",
+                "bmp",
+                "-pix_fmt",
+                "bgr24",
+            ]);
+        }
+        (ConvertKind::Image, "webp") => {
+            cmd.args([
+                "-frames:v",
+                "1",
+                "-an",
+                "-sn",
+                "-c:v",
+                "libwebp",
+                "-quality",
+                "90",
+                "-compression_level",
+                "4",
+            ]);
+        }
+        _ => return Err("不支持的目标格式".into()),
     }
     let output = cmd.arg(out.path()).output()?;
     if !output.status.success() {

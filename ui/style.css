@@ -739,3 +739,54 @@ footer {
 #content button span {
   white-space: nowrap;
 }
+.convert-intro {
+  margin: 0 0 10px;
+}
+.convert-note {
+  margin: 12px 0 0;
+  color: var(--dim);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.format-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+#content .format-option {
+  display: flex;
+  justify-content: flex-start;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg);
+  cursor: pointer;
+  white-space: normal;
+}
+#content .format-option:hover {
+  border-color: var(--dim);
+}
+#content .format-option:has(input:checked) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg));
+}
+.format-option input[type="radio"] {
+  flex: none;
+  margin: 3px 0 0;
+  accent-color: var(--accent);
+}
+.format-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.format-text b {
+  font-weight: 600;
+}
+.format-text small {
+  color: var(--dim);
+  line-height: 1.45;
+}

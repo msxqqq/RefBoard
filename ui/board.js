@@ -105,6 +105,69 @@ function dialog(title, body, buttons) {
     );
   modal.showModal();
 }
+function convertFormatDialog(msg) {
+  const formats = Array.isArray(msg.formats) ? msg.formats : [];
+  if (!formats.length) {
+    const p = el("p");
+    p.textContent = msg.error || "当前没有可用的转换格式。";
+    dialog("无法转换", p, [["关闭"]]);
+    return;
+  }
+  let chosen = formats.find((f) => f.recommended) || formats[0];
+  const body = el("div");
+  const intro = el("p");
+  intro.className = "convert-intro";
+  intro.textContent = `将「${msg.name}」转换为：`;
+  const options = el("div");
+  options.className = "format-options";
+  const note = el("p");
+  note.className = "convert-note";
+  note.textContent = "转换会生成新文件并替换画板上的当前素材；原文件不受影响，可撤销。";
+  let primary = null;
+  const update = () => {
+    if (primary) primary.textContent = `转换为 ${chosen.label}`;
+  };
+  for (const f of formats) {
+    const label = el("label");
+    label.className = "format-option";
+    const radio = el("input");
+    radio.type = "radio";
+    radio.name = "convert-format";
+    radio.value = f.id;
+    radio.checked = f.id === chosen.id;
+    const text = el("span");
+    text.className = "format-text";
+    const title = el("b");
+    title.textContent = f.label + (f.recommended ? " · 推荐" : "");
+    const hint = el("small");
+    hint.textContent = f.hint || "";
+    text.append(title, hint);
+    label.append(radio, text);
+    radio.onchange = () => {
+      if (radio.checked) {
+        chosen = f;
+        update();
+      }
+    };
+    options.append(label);
+  }
+  body.append(intro, options, note);
+  body.onkeydown = (e) => {
+    if (e.key === "Enter" && !e.isComposing && e.target instanceof HTMLInputElement) {
+      e.preventDefault();
+      modal.close();
+      send("convert", { asset: msg.asset, format: chosen.id });
+    }
+  };
+  dialog(msg.kind === "video" ? "用 FFmpeg 转换视频" : "用 FFmpeg 转换图片", body, [
+    ["取消"],
+    ["开始转换", () => send("convert", { asset: msg.asset, format: chosen.id })],
+  ]);
+  primary = $("modal").querySelector("footer .primary");
+  update();
+  const checked = options.querySelector("input:checked");
+  if (checked) checked.focus();
+}
 function home(list) {
   recent = list;
   $("cards").replaceChildren();
@@ -1599,6 +1662,9 @@ window.receive = (msg) => {
           }
       });
       break;
+    case "convertFormats":
+      if (single()?.asset === msg.asset) convertFormatDialog(msg);
+      break;
     case "layout": {
       if (!msg.fit) {
         edit(() => (items = msg.items));
@@ -1785,7 +1851,7 @@ const commands = {
   loop: ["循环播放"],
   backward: ["后退 5 秒", "J"],
   forward: ["前进 5 秒", "L"],
-  convert: ["用 FFmpeg 转换格式"],
+  convert: ["用 FFmpeg 转换格式…"],
   animate: ["播放 / 暂停 GIF"],
   palette: ["命令面板", "Ctrl+Shift+P"],
 };
@@ -1931,7 +1997,7 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
       dialog(
         "帮助",
         "Ctrl + O 添加任意文件，保存场景时一并打包。\n右键图片、视频、GIF 或文件卡片，选择「另存附件」保存原文件。\n双击附件卡片也可另存。单独拖入场景文件会打开场景。\nCtrl + V 粘贴网址或文字，双击卡片可编辑。\nCtrl + Shift + K 添加网页链接，右键链接可打开网页。\nCtrl + Shift + N 添加文字说明。\n\n" +
-          "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击图像或按空格聚焦，Ctrl + 空格查看全图。\nCtrl + N 添加底层注释框，自动框住所选内容。\n拖动标题可整组移动，双击标题或选中后按 Enter 改名。\nCtrl + 中键拖入注释框可加入分组，拖到框外可移出。按 Esc 取消。\n排列时先排组内素材，再按组排列，注释框自动调整大小。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\n点击播放条右端的倍速，选择视频或 GIF 的播放速度。\nK 播放或暂停，逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\nCtrl + Shift + P 搜索命令。",
+          "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击图像或按空格聚焦，Ctrl + 空格查看全图。\nCtrl + N 添加底层注释框，自动框住所选内容。\n拖动标题可整组移动，双击标题或选中后按 Enter 改名。\nCtrl + 中键拖入注释框可加入分组，拖到框外可移出。按 Esc 取消。\n排列时先排组内素材，再按组排列，注释框自动调整大小。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\n点击播放条右端的倍速，选择视频或 GIF 的播放速度。\nK 播放或暂停，逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\n右键图像或视频选择「用 FFmpeg 转换格式…」，选择目标格式并确认后开始转换。\nCtrl + Shift + P 搜索命令。",
         [["关闭"]],
       );
       break;
@@ -2124,7 +2190,7 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
       step(5);
       break;
     case "convert":
-      send("convert", { asset: one.asset });
+      send("convertFormats", { asset: one.asset });
       break;
   }
 }

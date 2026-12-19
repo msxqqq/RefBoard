@@ -21,7 +21,7 @@ RefBoard 是一款 Windows **参考素材管理软件**。你可以把图片、�
 
 - 常用图片可直接预览，包括 PNG、JPEG、GIF、WebP、BMP、SVG 和 AVIF。TIFF、HEIC 等格式会尝试使用 Windows 图像解码器。
 - 内置 TGA 和 PSD 预览。TGA 支持常见的真彩色、灰度及 RLE 压缩。PSD 读取文件中的合成图，支持常见的 RGB 和灰度文件。请在 Photoshop 保存时开启「最大兼容性」。不单独导入或编辑图层。
-- MP4、WebM 等视频在 WebView2 支持相应编码时可以直接播放。遇到无法播放的 AVI、MOV、MKV、WMV、FLV、MPEG 等视频，会尝试用 FFmpeg 提取首帧，右键可手动转换为 MP4。
+- MP4、WebM 等视频在 WebView2 支持相应编码时可以直接播放。遇到无法播放的 AVI、MOV、MKV、WMV、FLV、MPEG 等视频，会尝试用 FFmpeg 提取首帧；右键选择「用 FFmpeg 转换格式…」，先选择目标格式并确认后即可转换。
 - EXR、JPEG 2000、JPEG XL、DDS 等扩展图片格式会尝试使用 FFmpeg。扩展格式预览的长边最多 4096 像素。解码失败或缺少所需组件时，文件仍能作为附件保存。预览不会替换原附件，使用「另存附件」可取回原文件。
 - 多张高清 GIF 同时播放时，普通播放会改用后台生成并缓存的 360 像素宽、15 fps 低清循环代理，以大幅降低 CPU、GPU 与内存占用；放大查看、暂停、逐帧、倍速和非循环播放仍使用原始 GIF 精确解码。代理需要 FFmpeg，未安装时会自动回退为原图播放。导出和复制始终从原 GIF 取当前帧，不受代理分辨率影响。
 - 首次播放多个高清 GIF 时，生成代理约需十余秒（运行期间先播放原图，代理就绪后自动切换）；之后命中磁盘缓存即可直接从低清代理起播。
@@ -64,6 +64,8 @@ RefBoard 是一款 Windows **参考素材管理软件**。你可以把图片、�
 **播放速度**　点击视频或 GIF 播放条右侧的倍速按钮，选择 0.25× 到 2× 中的一档。点开菜单或点击空白处都不会改变速度。默认循环播放，仍可在右键菜单中切换循环。
 
 按住鼠标中键拖动画布，滚轮缩放。扩展格式预览、媒体转码和视频逐帧定位需要 FFmpeg；如果同时安装了可用的 FFprobe，视频逐帧会优先使用它，否则自动用 FFmpeg 读取帧时间，即使 FFprobe 缺失或损坏也不会弹窗。「用 FFmpeg 转换格式」会优先使用 libx264；如果当前 FFmpeg 是精简版、缺少 libx264，会自动改用 Windows Media Foundation 的 h264_mf 编码器（H.264 + AAC），两者都不可用时才会给出安装完整版 FFmpeg 的提示。可选安装命令为 `winget install --id Gyan.FFmpeg -e --scope user`，程序会在 `%LOCALAPPDATA%\Microsoft\WinGet\Links` 和系统 PATH 中查找工具；也可用环境变量 `REFBOARD_FFMPEG` 指定 FFmpeg 路径。
+
+**转换格式**　点击「用 FFmpeg 转换格式…」不会立刻开始转换：会先弹出格式选择框，列出当前 FFmpeg 实际可用的格式（例如视频的 MP4 / MOV / MKV / GIF 动图，以及编码器可用时的 WebM；图片的 PNG / JPEG / BMP，以及编码器可用时的 WebP），选中目标格式后点击「转换为 …」确认才开始，取消则不做任何事。转换结果会替换画板上的当前素材，原文件不受影响，可撤销。
 
 ## 从源码构建
 

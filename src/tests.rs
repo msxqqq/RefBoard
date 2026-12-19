@@ -296,10 +296,47 @@ fn conversion_prefers_libx264_then_falls_back_to_media_foundation() {
     assert!(!encoder_listed(none, "libx264"));
 }
 #[test]
+fn conversion_formats_follow_available_encoders() {
+    let fdm = ConvertCapabilities {
+        encoders: "Encoders:\n V..... h264_mf  H264 via MediaFoundation\n V..... gif  GIF\n V..... mjpeg  MJPEG\n V..... bmp  BMP\n V..... png  PNG\n A..... aac  AAC\n".into(),
+        filters: "Filters:\n ... palettegen  V->V\n ... paletteuse  VV->V\n ... fps  V->V\n ... scale  V->V\n".into(),
+    };
+    let video = convert_formats(ConvertKind::Video, &fdm);
+    let ids: Vec<_> = video.iter().map(|f| f.id).collect();
+    assert_eq!(ids, ["mp4", "mov", "mkv", "gif"]);
+    assert!(video[0].recommended);
+    let image = convert_formats(ConvertKind::Image, &fdm);
+    let ids: Vec<_> = image.iter().map(|f| f.id).collect();
+    assert_eq!(ids, ["png", "jpg", "bmp"]);
+    assert!(image[0].recommended);
+
+    let full = ConvertCapabilities {
+        encoders: "Encoders:\n V..... libx264  x264\n V..... libvpx-vp9  VP9\n A..... libopus  Opus\n V..... libwebp  WebP\n".into(),
+        filters: fdm.filters.clone(),
+    };
+    let video: Vec<_> = convert_formats(ConvertKind::Video, &full)
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    assert!(video.contains(&"webm"));
+    let image: Vec<_> = convert_formats(ConvertKind::Image, &full)
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(image, ["webp"]);
+
+    let bare = ConvertCapabilities {
+        encoders: "Encoders:\n V..... mpeg4  MPEG-4\n".into(),
+        filters: String::new(),
+    };
+    assert!(convert_formats(ConvertKind::Video, &bare).is_empty());
+    assert!(convert_formats(ConvertKind::Image, &bare).is_empty());
+}
+#[test]
 #[ignore = "Requires FFmpeg and a local clip"]
 fn convert_and_stream() -> Result<()> {
     let path = env::var_os("REFBOARD_TEST_MOVIE").ok_or("missing video")?;
-    let mp4 = convert(Media::from_path(PathBuf::from(path), 1)?, 2)?;
+    let mp4 = convert(Media::from_path(PathBuf::from(path), 1)?, 2, "mp4")?;
     let mut head = Vec::new();
     mp4.copy(0, 16, &mut head)?;
     assert_eq!(&head[4..8], b"ftyp");
