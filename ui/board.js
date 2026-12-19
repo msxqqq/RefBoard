@@ -33,6 +33,8 @@ let gesture = null,
   draw = false,
   player = null,
   visibilityFrame = 0,
+  zoomBusyUntil = 0,
+  zoomIdleTimer = 0,
   shownGray = null,
   shownGrid = -1;
 let mouse = [innerWidth / 2, innerHeight / 2],
@@ -447,7 +449,8 @@ function settlePlayback() {
   if (!nodes.size) return;
   const hidden = document.hidden;
   const focus = single()?.id;
-  const detail = detailGifId(focus);
+  const details = detailGifIds(focus);
+  const zooming = performance.now() < zoomBusyUntil;
   // Hysteresis: clips near the edge stay warm through normal zooming and
   // panning, and only decode work that moves well out of view is released.
   // Reactivation still requires entering the viewport.
@@ -461,13 +464,15 @@ function settlePlayback() {
     node.mediaActive = active;
     const playback = node.playback;
     if (playback instanceof GifPlayer) {
-      // Only the focused GIF (selected, under the pointer, or nearest the
-      // viewport center) may switch to the full-resolution original when
-      // zoomed in. Other playing GIFs stay on the lightweight proxy; loading
-      // many 1080p originals at once was the main source of zoom stutter.
-      playback.retarget?.(i, cam[2], devicePixelRatio, id === detail);
+      // All visible GIFs (up to MAX_DETAIL_GIFS; selected/pointer/center first)
+      // may switch to the full-resolution original when zoomed in. Hidden and
+      // merely retained GIFs stay on the proxy, and source changes are deferred
+      // until a wheel-zoom burst settles so the gesture itself stays smooth.
+      if (!zooming) playback.retarget?.(i, cam[2], devicePixelRatio, details.has(id));
       playback.setActive?.(active);
     } else if (playback instanceof HTMLVideoElement) {
+      // Videos have no proxy tier: every visible/active video decodes its
+      // original file at source resolution, including while zoomed in.
       if (!active) {
         if (!playback.paused) {
           node.autoPaused = true;
@@ -480,26 +485,25 @@ function settlePlayback() {
     }
   }
 }
-function detailGifId(focusId) {
-  const selected = focusId == null ? null : byId(focusId);
-  if (selected && gif(selected)) return selected.id;
+const MAX_DETAIL_GIFS = 4;
+function detailGifIds(focusId) {
+  const visible = items.filter((i) => gif(i) && itemOnScreen(i, 0));
+  if (!visible.length) return new Set();
   const el = document.elementFromPoint(mouse[0], mouse[1])?.closest?.(".item");
-  const under = byId(Number(el?.dataset.id));
-  if (under && gif(under) && itemOnScreen(under, 0)) return under.id;
-  // Wheel zoom can be anchored over empty canvas or a non-GIF card; keep one
-  // on-screen GIF sharp near the viewport center instead of switching them all.
-  let best = null,
-    bestDistance = Infinity;
-  for (const i of items) {
-    if (!gif(i) || !itemOnScreen(i, 0)) continue;
-    const [sx, sy] = screen([i.x, i.y]);
-    const distance = (sx - innerWidth / 2) ** 2 + (sy - innerHeight / 2) ** 2;
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      best = i;
-    }
-  }
-  return best?.id ?? null;
+  const underId = Number(el?.dataset.id);
+  const rank = (i) => (i.id === focusId ? 0 : i.id === underId ? 1 : 2);
+  const cx = innerWidth / 2,
+    cy = innerHeight / 2;
+  visible.sort((a, b) => {
+    const r = rank(a) - rank(b);
+    if (r) return r;
+    const [ax, ay] = screen([a.x, a.y]),
+      [bx, by] = screen([b.x, b.y]);
+    return (
+      (ax - cx) ** 2 + (ay - cy) ** 2 - ((bx - cx) ** 2 + (by - cy) ** 2) || a.id - b.id
+    );
+  });
+  return new Set(visible.slice(0, MAX_DETAIL_GIFS).map((i) => i.id));
 }
 function schedulePlaybackSettle() {
   if (!visibilityFrame) visibilityFrame = requestAnimationFrame(settlePlayback);
@@ -1702,6 +1706,13 @@ document.onwheel = (e) => {
   if (ratesOpen()) closeRates();
   if (gesture?.mode === "regroup") return;
   mouse = point(e);
+  zoomBusyUntil = performance.now() + 180;
+  clearTimeout(zoomIdleTimer);
+  zoomIdleTimer = setTimeout(() => {
+    zoomIdleTimer = 0;
+    zoomBusyUntil = 0;
+    schedulePlaybackSettle();
+  }, 200);
   zoom(mouse, Math.exp(-clamp(e.deltaY, -300, 300) * 0.0017));
 };
 document.onpointerdown = (e) => {
@@ -3011,7 +3022,7 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
       dialog(
         "帮助",
         "Ctrl + O 添加任意文件，保存场景时一并打包。\n右键图片、视频、GIF 或文件卡片，选择「另存附件」保存原文件。\n双击附件卡片也可另存。单独拖入场景文件会打开场景。\nCtrl + V 粘贴网址或文字，双击卡片可编辑。\nCtrl + Shift + K 添加网页链接，右键链接可打开网页。\nCtrl + Shift + N 添加文字说明。\nCtrl + Shift + W 打开「嵌入应用窗口…」；选中嵌入卡片后，Ctrl + Alt + D 改为直接放入窗口，Ctrl + Alt + C 改用实时画面。\n直接嵌入的原生窗口与卡片边界完全贴合；打开菜单时嵌入应用保持可见，仅在菜单覆盖处裁切。\n\n" +
-          "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击图像或按空格聚焦，Ctrl + 空格查看全图。\nCtrl + N 添加底层注释框，自动框住所选内容。\n拖动标题可整组移动，双击标题或选中后按 Enter 改名。\nCtrl + 中键拖入注释框可加入分组，拖到框外可移出。按 Esc 取消。\n排列时先排组内素材，再按组排列，注释框自动调整大小。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 Ctrl 拖动四角手柄可非等比缩放（鼠标需在手柄上；卡片内部仍是旋转）。\n图像 → 尺寸 → 重置图像比例可多选恢复源图宽高比（保持中心与面积）。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\n点击播放条右端的倍速，选择视频或 GIF 的播放速度。\nK 播放或暂停，逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\n放大时只有焦点 GIF（选中的、鼠标所在或最靠近视口中心的一个）切回原图，其余继续使用低清代理以保证连续缩放流畅。\n右键图像或视频选择「用 FFmpeg 转换格式…」，选择目标格式并确认后开始转换。\nCtrl + Shift + P 搜索命令。",
+          "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击图像或按空格聚焦，Ctrl + 空格查看全图。\nCtrl + N 添加底层注释框，自动框住所选内容。\n拖动标题可整组移动，双击标题或选中后按 Enter 改名。\nCtrl + 中键拖入注释框可加入分组，拖到框外可移出。按 Esc 取消。\n排列时先排组内素材，再按组排列，注释框自动调整大小。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 Ctrl 拖动四角手柄可非等比缩放（鼠标需在手柄上；卡片内部仍是旋转）。\n图像 → 尺寸 → 重置图像比例可多选恢复源图宽高比（保持中心与面积）。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\n点击播放条右端的倍速，选择视频或 GIF 的播放速度。\nK 播放或暂停，逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\n放大停下后，画面内可见的 GIF（最多同时 4 个；超出时优先选中的、鼠标下的和靠近中心的）都切回原图，其余保持低清代理；视频始终按原文件原画质播放。\n右键图像或视频选择「用 FFmpeg 转换格式…」，选择目标格式并确认后开始转换。\nCtrl + Shift + P 搜索命令。",
         [["关闭"]],
       );
       break;
