@@ -1,6 +1,6 @@
-# RefBoard 性能优化与修复报告（v0.1.14）
+# RefBoard 性能优化与修复报告（v0.1.15）
 
-本次优化针对“同一画板内同时播放大量高清 GIF 与视频”时的卡顿、CPU/GPU 高占用和内存暴涨问题（基线 v0.1.11，随 v0.1.14 发布）。结论先说：在 6 核 i5-8400 + GTX 1060 3GB 上，30 个 1920×1080 / 24fps GIF 同时播放从 **2.7 fps 提升到 60 fps**，工作集从 **约 15.6 GB 降到约 0.47 GB**，GPU 从 **90% 降到约 26%**，CPU 从 **32.7% 降到约 12.7%**；30 GIF + 24 个 1080p H.264 视频混播从 **1.7 fps、视频丢帧 40%** 恢复到 **30 fps 视频正常播放、界面交互 59.4 fps、视频丢帧 1.5%**。完整原始报告与复现脚本保存在 `D:\UGit\RefBoard-bench`。
+本次优化针对“同一画板内同时播放大量高清 GIF 与视频”时的卡顿、CPU/GPU 高占用和内存暴涨问题（基线 v0.1.11，随 v0.1.15 发布）。结论先说：在 6 核 i5-8400 + GTX 1060 3GB 上，30 个 1920×1080 / 24fps GIF 同时播放从 **2.7 fps 提升到 60 fps**，工作集从 **约 15.6 GB 降到约 0.47 GB**，GPU 从 **90% 降到约 26%**，CPU 从 **32.7% 降到约 12.7%**；30 GIF + 24 个 1080p H.264 视频混播从 **1.7 fps、视频丢帧 40%** 恢复到 **30 fps 视频正常播放、界面交互 59.4 fps、视频丢帧 1.5%**。完整原始报告与复现脚本保存在 `D:\UGit\RefBoard-bench`。
 
 ## 0. 本次反馈修复（2026-12-19 上午）
 
@@ -11,6 +11,11 @@
 3. **WebView2Loader.dll 打包进 exe**：新增 `vendor/webview2-com-sys`，内嵌官方 x64 `WebView2Loader.dll`，用 `GetProcAddress` 解析 5 个入口；首次使用释放到 `%LOCALAPPDATA%\RefBoard\Runtime\WebView2Loader-0.39.1.dll`（缓存按版本命名，加载前校验字节与内嵌数据一致，损坏时覆盖重写；若 exe 旁已有兼容 DLL 则优先使用）。最终 `RefBoard.exe` 导入表中**不再有 WebView2Loader.dll**，可单独复制运行；发布 zip 不再包含该 DLL。验证：只含单个 exe 的干净目录启动成功、自动释放 loader、WebView2/CDP、视频逐帧与 GIF 播放均正常；在运行时缓存中放入 10 字节损坏文件后再启动，能自动覆盖为正确 160,880 B loader 并正常通过视频 4/4。
 4. **FFmpeg 转换视频总是提示无法转换**：根因是本机 `ffmpeg.exe` 为精简构建（FDM 附带），只包含 `h264_mf` / `mpeg4` / `aac`，**没有 `libx264`**；而 `convert()` 硬编码了 `-c:v libx264 -preset veryfast`，FFmpeg 直接报 `Unrecognized option 'preset'`，应用又只显示通用错误。修复：转换前解析 `ffmpeg -encoders`，**优先 `libx264`，缺失时自动回退 Windows Media Foundation `h264_mf`**（`-rate_control quality -quality 80`，H.264 + AAC）；失败时把 FFmpeg 的最后一行错误带进提示；两种编码器都没有时明确提示安装完整版 FFmpeg；新增 `REFBOARD_FFMPEG` 路径覆盖便于测试。验证：同一台机器上真实 App 将 AVI 转成 1920×1080 / 6 s MP4 并在 WebView2 中正常播放；带音轨 AVI 转换输出 H.264 + AAC；`convert_and_stream` 集成测试在精简 FFmpeg 下通过。
 5. **转换格式交互过于简单粗暴**：点击「用 FFmpeg 转换格式…」原先立刻按默认格式开始转换，无法选择目标格式，也没有确认步骤。现在点击后先请求后端探测 `ffmpeg -encoders` / `-filters` 并弹出格式选择框：视频可选 **MP4（推荐）/ MOV / MKV / GIF 动图**，编码器可用时还会出现 **WebM**；图片可选 **PNG（推荐）/ JPEG / BMP**，编码器可用时出现 **WebP**。默认选中推荐项；单选切换会同步更新底部「转换为 X」按钮；只有点击该按钮才开始转换，点击「取消」/Esc 不做任何事。每个选项带编码器/尺寸/用途提示。验证：视频对话框 10/10（先弹窗且未转换、切换 MOV 更新按钮、取消中止、确认 MP4 播放、确认 GIF 生成 90 帧动画）；图片对话框 4/4（PNG→JPEG→BMP→PNG 尺寸保持）；另用支持 VP9/Opus 的 FFmpeg 验证 WebM 选项出现、转换及 WebView2 播放 4/4。
+6. **多选 GIF/视频/图片复制后粘贴，偶尔得到整张截图**：旧 `copy()` 把素材快照放进内部剪贴板的同时，异步把**合成的 PNG 截图 + 识别 token** 写入系统剪贴板——对多个全尺寸 GIF 合成需要数秒。旧逻辑只比较 token 文本；写入完成前按 `Ctrl+V` 时，系统剪贴板仍是上一次复制的截图/旧 token，token 不匹配后直接走「粘贴图片」分支，出现一张“粘贴图像.png”（多张卡片的整体截图）；菜单粘贴先读到 image 条目或旧 `clipboard.length` 兜底也会触发。用户进一步明确：**不需要“外部得到整体截图”，复制到别的软件或另一个 RefBoard 时应当还是原始素材**。最终修复：
+   - 完全移除复制时的 `pngData`/画板截图写入；新增 `src/clipboard.rs`，通过 Win32 **CF_HDROP** 把选中素材的真实文件写入系统剪贴板（保留文件名与完整字节；多个素材为多文件；临时文件在 `%LOCALAPPDATA%\RefBoard\Clipboard\<token>\`，7 天后清理）。图片仍是图片文件、GIF 仍是动画 GIF 文件、视频仍是视频文件；不再产生任何整体截图或合成位图。
+   - **同一个 RefBoard 窗口**仍用内部剪贴板精确复制 items（保留位置、编组、裁剪等）。Rust 在写入后记录 `GetClipboardSequenceNumber`；粘贴时比较序列：一致 → 内部复制；不一致 → 读取 CF_HDROP 文件导入（另一个 RefBoard 窗口或外部文件列表）；没有文件 → 外部图片/文字走系统剪贴板读取。复制后写入未完成/失败时，`Ctrl+V` 和菜单粘贴直接复制内部素材；连续复制由 JS 队列串行化，只让最新一次生效。
+   - **另一个 RefBoard 窗口**粘贴 CF_HDROP 文件后成为真实的 GIF/视频/图片素材（实测 GIF 原生动画）；这些文件不会被后续复制或源窗口退出删除（保留 7 天）。纯文字卡片复制写入 `CF_UNICODETEXT`（外部得到文字），同窗口粘贴仍精确复制原卡片。
+   - 验证：GIF 10/10（含写入中 Ctrl+V/菜单粘贴、写完粘贴、连续两次复制、外部文字/图片、剪切）；视频 4/4、图片 4/4；系统剪贴板检查 GIF/视频/图片各 4/4（CF_HDROP 真实文件、文件大小匹配、`ContainsImage=false`）；跨 RefBoard 窗口 4/4（实际按 Ctrl+V 得到 2 个动画 GIF、源窗口再次复制并退出后仍可读取）；纯文字卡片 2/2（系统剪贴板为文字、同窗口仍精确复制卡片）。
 
 ## 1. 测试环境与压力语料
 
@@ -126,11 +131,14 @@
 - GIF poster 首帧：30 个真实 GIF 首帧共约 3.5 MB（旧每项固定 4 MiB，共约 120 MB）。
 - GIF 代理（gif-01，6.27 MB）：冷生成 1.49–1.98 s，热命中 0.148–0.323 ms，输出 140,817 B（44.5× 小）。
 - `?meta`：gif-01 358 B / 4.7 ms；30 个 GIF 合计 10.7 KB（原图 157.7 MB）；Rust 与 JS 时间线 30/30 一致。
-- Rust 单测：**54 passed / 0 failed / 5 ignored**（`cargo test --release --locked`；含 FFmpeg/FFprobe 的 ignored 项）；日志 `D:\UGit\RefBoard-bench\reports\v014-test.log`。新增覆盖：`framecrc` 时间线解析、`showinfo` 回退解析、「统一尺寸」等比适配、转换编码器选择（libx264 优先 / h264_mf 回退）、按 FFmpeg 能力生成格式列表。
+- Rust 单测：**56 passed / 0 failed / 5 ignored**（`cargo test --release --locked`；含 FFmpeg/FFprobe 的 ignored 项）；日志 `D:\UGit\RefBoard-bench\reports\v015-test.log`。新增覆盖：`framecrc` 时间线解析、`showinfo` 回退解析、「统一尺寸」等比适配、转换编码器选择（libx264 优先 / h264_mf 回退）、按 FFmpeg 能力生成格式列表、CF_HDROP 文件列表编码与剪贴板文件名清理/去重。
 - Edge 功能测试：`functional.mjs` **21/21 PASS**（代理起播、放大切回原图、缩小切回代理、暂停/逐帧/seek/倍速/循环、离屏与恢复、导出原分辨率、保存序列化、addAssets 尺寸）；结果 `reports/functional-results.json`。
 - 真实 App 功能测试：`app-functional.mjs` 在最终 exe 上 **10/10 PASS**（30 个 GIF 全部原生+360p 代理、0 decoder；暂停精确帧 1920×1080；逐帧 +1；seek 目标帧；取消选中回原生代理；放大到原图 1920×1080、缩回代理；离屏全部 inactive 且不改变 paused、无 decoder；fit 恢复；代理播放期间导出 PNG）；结果 `reports/app-functional-results.json`、截图 `reports/app-functional-screenshot.jpg`、导出样例 `reports/app-functional-export.png`。
 - 反馈修复回归：`app-fixes-test.mjs` 在无 FFprobe、仅含单个 exe 的干净目录中 **4/4 PASS**（24 视频场景：选中视频时时间线尚未加载→逐帧按需加载 180 帧；前进/后退各一帧；无 FFprobe/缺 DLL 报错；统一尺寸 300×100 目标下 100×300→33.33×100、200×200→100×100）。结果 `reports/app-fixes-results.json`、控制台 `reports/app-fixes-console.txt`。
 - FFmpeg 转换回归：`app-convert-test.mjs` 在真实 App 中打开含 AVI 的场景 → 点击转换先弹出格式选择框（未开始转换）→ 选 MOV 时确认按钮变为「转换为 MOV」→ 取消后素材不变 → 确认默认 MP4 得到 1920×1080 / 6 s MP4 并播放（`currentTime` 正常推进）→ 再选 GIF 得到 90 帧动画；10/10 通过。`app-convert-image-test.mjs` 验证图片选项 PNG/JPEG/BMP 与三种输出；`app-convert-webm-test.mjs` 用支持 VP9/Opus 的 FFmpeg 验证 WebM 选项、转换与播放。结果 `reports/app-convert-results.json`、`app-convert-image-results.json`、`app-convert-webm-results.json`，对话框截图 `reports/app-convert-dialog.jpg`。
+- 剪贴板回归：`app-clipboard-test.mjs`（30 GIF）**10/10**、`app-clipboard-media-test.mjs` 视频 **4/4** / 图片 **4/4**。覆盖：普通多选复制粘贴、写入未完成时 Ctrl+V 与菜单粘贴、写完后再粘贴、连续两次复制只粘贴最新选择、外部文字、外部图片、剪切后立即粘贴。结果 `reports/app-clipboard-results.json`、`app-clipboard-videos-results.json`、`app-clipboard-images-results.json`。
+- 系统剪贴板回归：`app-clipboard-system-test.mjs` 对 GIF、视频、图片各 **4/4**：通过 `System.Windows.Forms.Clipboard` 确认 `ContainsFileDropList=true`、`ContainsImage=false`，文件列表中的真实素材文件名/大小与所选素材一致。结果 `reports/app-clipboard-system-{gifs,videos,images}-results.json`。
+- 跨窗口剪贴板：`app-clipboard-cross-test.mjs` **4/4**：两个 RefBoard 窗口共享同一 WebView2 浏览器；在 A 窗口复制 2 个 GIF，在 B 窗口按 `Ctrl+V` 得到 2 个真实 GIF（字节数一致、原生动画播放）；A 再复制其他素材并退出后，B 中已粘贴的 GIF 仍可读取。纯文字复制：`app-clipboard-text-test.mjs` **2/2**（外部为文字、无位图；同窗口精确复制卡片）。结果 `reports/app-clipboard-cross-results.json`、`reports/app-clipboard-text-console.txt`。
 - GifPlayer Node 模拟单测 49/49；真实 Edge 3 GIF 冒烟通过（无 decoder/objectURL 泄漏、rAF≈60、`?meta` 优先、`?proxy=360` 未产生整段原图请求）。
 - 真实 App after 矩阵 7 场全部 exit 0，原始报告见 `D:\UGit\RefBoard-bench\reports\app-after-matrix.json`；视频 3 次复测与基线复测见上。
 - **打包验证：见 §6；最终 zip 解压后是“仅单个 exe + 文档”的目录，直接启动、视频逐帧、统一尺寸与 30 GIF 热代理播放均已验证。**
@@ -148,9 +156,9 @@
 
 ## 6. 交付与打包
 
-- 可执行文件：`D:\UGit\RefBoard\target\release\RefBoard.exe`（4,416,512 B，SHA-256 `75F4383E84E80682C534EE4255A0852BD48D774EB3B677EB85C5526B45866F97`）；**单文件，导入表已无 `WebView2Loader.dll`**。
+- 可执行文件：`D:\UGit\RefBoard\target\release\RefBoard.exe`（4,452,352 B，SHA-256 `83DA9C6D273358D20708F76540B4AA53A1A7D809278D72DF6FC87F6D44358100`）；**单文件，导入表已无 `WebView2Loader.dll`**。
 - `WebView2Loader.dll` 不再单独分发：其 160,880 B 官方 x64 数据内嵌在 exe 中，并在首次运行时释放到 `%LOCALAPPDATA%\RefBoard\Runtime\WebView2Loader-0.39.1.dll`（实测该文件 SHA-256 `86545B66CDB0603BC26B626FB9AD610CB6E71F28D468F5EA66DF23B03DDA96D5`）；`build.rs` 不再复制 DLL。
-- 分发包：`D:\UGit\RefBoard\dist\RefBoard-v0.1.14-windows-x64.zip`，**仅含 `RefBoard.exe`、`README.md`、`PERFORMANCE.md`**；压缩包与可执行文件的 SHA-256 记录在同目录 `SHA256SUMS.txt`（并见最终交付消息）。
+- 分发包：`D:\UGit\RefBoard\dist\RefBoard-v0.1.15-windows-x64.zip`，**仅含 `RefBoard.exe`、`README.md`、`PERFORMANCE.md`**；压缩包与可执行文件的 SHA-256 记录在同目录 `SHA256SUMS.txt`（并见最终交付消息）。
 - 打包验证：新 zip 解压至仅含上述 3 个文件（无 DLL）的干净目录后直接启动：WebView2 正常创建、自动释放内嵌 loader、CDP 可连接；24 视频场景 `app-fixes-test` **4/4**、30 GIF 热代理场景 `app-functional` **10/10**。另在启动前仅含 `RefBoard.exe` 一个文件的 `single-exe-test` 目录完成相同 4/4 + 10/10 验证；结束后进程树均干净退出、无残留。
 
 ## 7. 如何复现
@@ -177,7 +185,8 @@ $node = "C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependenci
 ## 8. 主要改动文件
 
 - `ui/playback.js`：混合 GIF 播放、代理/原图自适应、`?meta` 时间线、精确控制状态机。
-- `ui/board.js`：离屏/窗口隐藏调度（带滞回）、视频 lazy ffprobe/rVFC、GIF 导出原图、GIF 尺寸与代理 retarget、播放视图状态、转换格式选择/确认对话框；`ui/style.css`：格式选项卡片样式。
+- `ui/board.js`：离屏/窗口隐藏调度（带滞回）、视频 lazy ffprobe/rVFC、GIF 导出原图、GIF 尺寸与代理 retarget、播放视图状态、转换格式选择/确认对话框、复制改为真实素材文件剪贴板（内部剪贴板 + 剪贴板序列号判定，无截图）；`ui/style.css`：格式选项卡片样式。
+- `src/clipboard.rs`（新增）：Win32 CF_HDROP 写入真实素材文件、CF_UNICODETEXT 文字复制、剪贴板序列号、临时文件安全命名/去重、7 天清理；`src/main.rs`：`copyMedia` 后台任务、`pasteFiles` 按序列号区分内部素材与 CF_HDROP 文件、`ClipboardCopied/CopyFailed` 事件。
 - `src/proxy.rs`（新增）：GIF 代理生成/缓存/并发控制/trim；`src/media.rs`：`?meta`、`?proxy=360`、共享句柄定位读、poster 增量读、FFprobe 验证与 FFmpeg 帧时间回退、`REFBOARD_FFMPEG` 覆盖；`src/scene.rs`：零拷贝打开、可覆盖保存、统一尺寸等比适配；`src/preview.rs`：trim 代理；`src/tests.rs`：新测试；`src/main.rs`：`mod proxy`、调试/GPU 参数透传、关闭系统错误弹窗、转换格式目录/能力探测/编码器回退、MP4/MOV/MKV/WebM/GIF 与 PNG/JPEG/BMP/WebP 输出；`README.md`、`PERFORMANCE.md`、`.github/workflows/release.yml`。
 - `vendor/webview2-com-sys`（新增）：内嵌 WebView2Loader、运行时解析 5 个入口；`Cargo.toml` 新增 `[patch.crates-io]` 与 `Win32_System_Diagnostics_Debug` feature；`Cargo.lock` 仅把 `webview2-com-sys` 指向本地路径；`build.rs` 不再复制 `WebView2Loader.dll`。
 - 未改动 `ui/playback.js`（本轮）；`Cargo.toml`/`Cargo.lock` 相比初版优化有上述最小改动。

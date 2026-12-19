@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod clipboard;
 mod media;
 mod overlay;
 mod preview;
@@ -38,6 +39,8 @@ enum Msg {
     Saved(PathBuf),
     Failed(String),
     Converted(u64, Media),
+    ClipboardCopied { token: String, seq: u32 },
+    ClipboardCopyFailed { token: String, error: String },
     Extracted,
     Exit,
 }
@@ -90,33 +93,6 @@ fn open_web(text: &str) -> Result<()> {
         return Err("无法启动默认浏览器".into());
     }
     Ok(())
-}
-fn clipboard_files() -> Vec<PathBuf> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr::null_mut};
-    use windows_sys::Win32::{System::DataExchange::*, UI::Shell::DragQueryFileW};
-    const CF_HDROP: u32 = 15;
-    let mut paths = vec![];
-    // The clipboard owns the drop handle. Copy the paths while it remains open.
-    unsafe {
-        if OpenClipboard(null_mut()) == 0 {
-            return paths;
-        }
-        let h = GetClipboardData(CF_HDROP);
-        if !h.is_null() {
-            for i in 0..DragQueryFileW(h, u32::MAX, null_mut(), 0) {
-                let size = DragQueryFileW(h, i, null_mut(), 0);
-                if !(1..=32767).contains(&size) {
-                    continue;
-                }
-                let mut buf = vec![0; size as usize + 1];
-                if DragQueryFileW(h, i, buf.as_mut_ptr(), size + 1) == size {
-                    paths.push(PathBuf::from(OsString::from_wide(&buf[..size as usize])));
-                }
-            }
-        }
-        CloseClipboard();
-    }
-    paths
 }
 // The asset IDs are reserved while input is blocked by the load operation.
 // Start the slow thumbnails here so the UI thread never waits on their setup.
@@ -287,12 +263,44 @@ impl App {
                     self.attach(paths, v["position"].clone())?;
                 }
             }
+            "copyMedia" => {
+                let token = v["token"].as_str().unwrap_or("").to_string();
+                let assets: Vec<u64> = v["assets"]
+                    .as_array()
+                    .map(|list| list.iter().filter_map(Value::as_u64).collect())
+                    .unwrap_or_default();
+                let text = v["text"].as_str().map(str::to_string);
+                let store = self.store.clone();
+                let dir = self.dir.join("Clipboard");
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    let msg = match clipboard::copy_assets(
+                        &store,
+                        &assets,
+                        text.as_deref(),
+                        &token,
+                        &dir,
+                    ) {
+                        Ok(seq) => Msg::ClipboardCopied { token, seq },
+                        Err(error) => Msg::ClipboardCopyFailed {
+                            token,
+                            error: error.to_string(),
+                        },
+                    };
+                    let _ = proxy.send_event(msg);
+                });
+            }
             "pasteFiles" => {
-                let paths = clipboard_files();
-                if paths.is_empty() {
-                    self.notify(json!({"event":"pasteContent"}));
+                let expect = v["expectSeq"].as_u64().unwrap_or(0);
+                if expect != 0 && expect == clipboard::sequence() as u64 {
+                    self.notify(json!({"event":"pasteInternal"}));
                 } else {
-                    self.attach(paths, v["position"].clone())?;
+                    let paths = clipboard::files();
+                    if paths.is_empty() {
+                        self.notify(json!({"event":"pasteContent"}));
+                    } else {
+                        self.attach(paths, v["position"].clone())?;
+                    }
                 }
             }
             "openWeb" => open_web(v["url"].as_str().ok_or("无效的网页链接")?)?,
@@ -587,6 +595,7 @@ impl App {
                 let scale = self.win.scale_factor();
                 return self.files(paths, json!([x as f64 / scale, y as f64 / scale]));
             }
+            Msg::ClipboardCopied { .. } | Msg::ClipboardCopyFailed { .. } => {}
             _ => {
                 self.busy = false;
                 self.notify(json!({"event":"busy","text":""}))
@@ -644,6 +653,12 @@ impl App {
                 let info = m.ui_info();
                 self.store.lock().unwrap().insert(m.info.id, m);
                 self.notify(json!({"event":"converted","old":old,"info":info}))
+            }
+            Msg::ClipboardCopied { token, seq } => {
+                self.notify(json!({"event":"clipboardCopied","token":token,"seq":seq}))
+            }
+            Msg::ClipboardCopyFailed { token, error } => {
+                self.notify(json!({"event":"clipboardCopyFailed","token":token,"error":error}))
             }
             Msg::Failed(s) => {
                 if self.current.is_none() && self.store.lock().unwrap().is_empty() {
@@ -1051,6 +1066,10 @@ fn run() -> Result<()> {
         PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("本地数据目录不可用")?).join("RefBoard");
     fs::create_dir_all(&dir)?;
     thread::spawn(preview::trim_cache);
+    let clipboard_dir = dir.join("Clipboard");
+    thread::spawn(move || {
+        clipboard::trim(&clipboard_dir, std::time::Duration::from_secs(7 * 86400))
+    });
     let recent = fs::read(dir.join("recent.json"))
         .ok()
         .and_then(|s| serde_json::from_slice(&s).ok())

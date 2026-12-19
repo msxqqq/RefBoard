@@ -36,6 +36,15 @@ let mouse = [innerWidth / 2, innerHeight / 2],
   toastTimer,
   recent = [],
   pending = 0;
+let clipboardPending = false,
+  clipboardSystem = false,
+  clipboardSerial = 0,
+  clipboardSeq = 0,
+  clipboardJob = false,
+  clipboardQueued = false;
+function internalClipboardOnly() {
+  return clipboard.length > 0 && (clipboardPending || !clipboardSystem);
+}
 let prefs = {
   mute: true,
   loop: true,
@@ -1313,22 +1322,51 @@ window.onresize = view;
 function copy(cut = false) {
   clipboard = structuredClone(chosen());
   if (!clipboard.length) return;
-  const text = "RefBoard:" + Date.now();
-  clipboard.token = text;
-  if (navigator.clipboard) {
-    const image = pngData(clipboard, 4096).then(
-      (png) => new Blob([Uint8Array.fromBase64(png)], { type: "image/png" }),
-    );
-    navigator.clipboard
-      .write([
-        new ClipboardItem({
-          "image/png": image,
-          "text/plain": new Blob([text], { type: "text/plain" }),
-        }),
-      ])
-      .catch(() => toast("已复制到参考板内部剪贴板"));
-  }
+  clipboard.token = "RefBoard:" + Date.now() + ":" + ++clipboardSerial;
+  clipboardPending = true;
+  clipboardSystem = false;
+  clipboardSeq = 0;
+  if (clipboardJob) clipboardQueued = true;
+  else startClipboardCopy();
   if (cut) action("delete");
+}
+function startClipboardCopy() {
+  if (!clipboard.length) {
+    clipboardJob = false;
+    clipboardQueued = false;
+    clipboardPending = false;
+    clipboardSystem = false;
+    clipboardSeq = 0;
+    return;
+  }
+  const snapshot = clipboard;
+  const assets = [...new Set(snapshot.filter((i) => i.asset > 0).map((i) => i.asset))];
+  const text = assets.length
+    ? ""
+    : snapshot
+        .map((i) => i.text)
+        .filter((t) => typeof t === "string" && t.trim())
+        .join("\n\n");
+  clipboardJob = true;
+  clipboardQueued = false;
+  send("copyMedia", { token: snapshot.token, assets, text });
+}
+function finishClipboardCopy(token, ok, seq, error) {
+  clipboardJob = false;
+  if (token === clipboard.token) {
+    if (ok) {
+      clipboardPending = false;
+      clipboardSystem = true;
+      clipboardSeq = seq >>> 0;
+    } else {
+      clipboardPending = false;
+      clipboardSystem = false;
+      clipboardSeq = 0;
+      clipboardQueued = false;
+      toast(error ? "已复制到参考板内部剪贴板：" + error : "已复制到参考板内部剪贴板");
+    }
+  }
+  if (clipboardQueued && clipboard.length) startClipboardCopy();
 }
 function duplicate(list) {
   if (!list.length) return;
@@ -1364,42 +1402,65 @@ async function pasteImage(file) {
   send("paste", { data: c.toDataURL().split(",")[1] });
 }
 let pastePosition, pasteFallback;
-function pasteFiles(position, fallback) {
+function pasteFiles(position, fallback, expectSeq = 0) {
   pastePosition = position;
   pasteFallback = fallback;
-  send("pasteFiles", { position });
+  send("pasteFiles", { position, expectSeq });
 }
 async function paste(position) {
+  // Only reached for external content (Rust already handled our own copies
+  // and CF_HDROP file lists).
   try {
-    for (const entry of await navigator.clipboard.read()) {
-      const text = entry.types.includes("text/plain")
-        ? await (await entry.getType("text/plain")).text()
-        : "";
-      if (clipboard.length && text === clipboard.token) {
-        duplicate(clipboard);
-        return;
+    const entries = await navigator.clipboard.read();
+    // Read every text representation first: a ClipboardItem may report the
+    // image before its text/plain content.
+    const texts = [];
+    for (const entry of entries) {
+      if (entry.types.includes("text/plain")) {
+        try {
+          texts.push(await (await entry.getType("text/plain")).text());
+        } catch {}
       }
+    }
+    for (const entry of entries) {
       const image = entry.types.find((t) => t.startsWith("image/"));
       if (image) {
         await pasteImage(await entry.getType(image));
         return;
       }
-      if (pasteText(text, position)) return;
     }
-  } catch {}
-  if (clipboard.length) duplicate(clipboard);
-  else toast("请复制文件、网页链接或文字后粘贴");
+    for (const text of texts) if (pasteText(text, position)) return;
+  } catch {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (pasteText(text, position)) return;
+    } catch {}
+  }
+  toast("请复制文件、网页链接或文字后粘贴");
 }
 document.onpaste = (e) => {
   if (modal.open || pending || !$("busy").hidden) return;
-  const text = e.clipboardData.getData("text/plain") || e.clipboardData.getData("text/uri-list");
-  if (clipboard.length && text === clipboard.token) {
+  if (internalClipboardOnly()) {
+    e.preventDefault();
     duplicate(clipboard);
     return;
   }
-  const file = e.clipboardData.files[0];
-  if (file) pasteFiles(mouse, file);
-  else if (!pasteText(text, mouse) && clipboard.length) duplicate(clipboard);
+  const text = e.clipboardData.getData("text/plain") || e.clipboardData.getData("text/uri-list");
+  // A media copy puts only CF_HDROP on the system clipboard, so text here is
+  // always external. A text-only internal copy is verified through the
+  // clipboard sequence number below instead.
+  if (text && !(clipboard.length && clipboard.every((i) => !(i.asset > 0)))) {
+    if (pasteText(text, mouse)) {
+      e.preventDefault();
+      return;
+    }
+  }
+  e.preventDefault();
+  pasteFiles(
+    mouse,
+    e.clipboardData.files[0],
+    clipboard.length && clipboardSystem ? clipboardSeq : 0,
+  );
 };
 function flatten(list, limit, preview = false) {
   return drawLayers(list, limit, preview, false).next().value;
@@ -1566,6 +1627,11 @@ function reset() {
   items = [];
   selection.clear();
   media.clear();
+  clipboardSerial++;
+  clipboardPending = false;
+  clipboardSystem = false;
+  clipboardSeq = 0;
+  clipboardQueued = false;
   clipboard = [];
   undo = [];
   redo = [];
@@ -1623,6 +1689,16 @@ window.receive = (msg) => {
         if (file.type.startsWith("image/")) pasteImage(file).catch(() => toast("无法粘贴图像"));
         else toast("请将文件拖到画布，或用 Ctrl + O 添加");
       } else paste(pastePosition || mouse);
+      break;
+    case "pasteInternal":
+      pasteFallback = null;
+      if (clipboard.length) duplicate(clipboard);
+      break;
+    case "clipboardCopied":
+      finishClipboardCopy(msg.token, true, msg.seq);
+      break;
+    case "clipboardCopyFailed":
+      finishClipboardCopy(msg.token, false, 0, msg.error);
       break;
     case "request":
       request(msg.action);
@@ -2012,7 +2088,13 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
       copy(k === "cut");
       break;
     case "paste":
-      pasteFiles(position);
+      if (internalClipboardOnly()) duplicate(clipboard);
+      else
+        pasteFiles(
+          position,
+          undefined,
+          clipboard.length && clipboardSystem ? clipboardSeq : 0,
+        );
       break;
     case "duplicate":
       duplicate(chosen());
