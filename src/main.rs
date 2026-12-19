@@ -360,7 +360,36 @@ impl App {
                     let y = (v["y"].as_f64().unwrap_or(0.) * scale).round() as i32;
                     let w = (v["w"].as_f64().unwrap_or(1.) * scale).round() as i32;
                     let h = (v["h"].as_f64().unwrap_or(1.) * scale).round() as i32;
-                    direct::set_rect(id, x, y, w, h, v["visible"].as_bool().unwrap_or(true));
+                    let z = v["z"].as_i64().unwrap_or(0);
+                    let occluders: Vec<(i32, i32, i32, i32)> = v["occluders"]
+                        .as_array()
+                        .map(|rects| {
+                            rects
+                                .iter()
+                                .take(128)
+                                .filter_map(|rect| {
+                                    let r = rect.as_array()?;
+                                    if r.len() < 4 {
+                                        return None;
+                                    }
+                                    let n = |i: usize| {
+                                        r[i].as_f64().map(|x| (x * scale).round() as i32)
+                                    };
+                                    Some((n(0)?, n(1)?, n(2)?, n(3)?))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    direct::set_rect(
+                        id,
+                        x,
+                        y,
+                        w,
+                        h,
+                        v["visible"].as_bool().unwrap_or(true),
+                        z,
+                        &occluders,
+                    );
                 }
             }
             "openWeb" => open_web(v["url"].as_str().ok_or("无效的网页链接")?)?,

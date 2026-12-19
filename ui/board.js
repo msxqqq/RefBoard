@@ -214,6 +214,7 @@ const byId = (id) => items.find((i) => i.id === id);
 const chosen = () => items.filter((i) => selection.has(i.id));
 const movable = () => chosen().filter((i) => !i.locked);
 const single = () => (selection.size === 1 ? byId([...selection][0]) : null);
+const itemAt = (target) => byId(Number(target.closest?.(".item, .embed-head")?.dataset.id));
 const video = (i) => {
   const a = media.get(i?.asset);
   return !!(a?.movie && !a.still && !isAttachment(i));
@@ -864,6 +865,46 @@ function syncDirectRects() {
   if (!directItems.size) return;
   const hide =
     modal.open || document.hidden || !!$("menus").children.length || !$("busy").hidden || draw;
+  // Native children always paint above WebView2. Collect the DOM layers that
+  // are ranked above a card and pass their viewport rectangles as holes for
+  // the native window region: selected cards, frame members, other embed
+  // title bars and annotation frame titles. This keeps the visible stacking
+  // order identical to the DOM stacking order.
+  const above = [];
+  for (const node of nodes.values()) {
+    const i = byId(Number(node.dataset.id));
+    if (!i) continue;
+    if (isFrame(i)) {
+      const bg = node.firstElementChild,
+        bgZ = Number.parseInt(bg.style.zIndex, 10);
+      if (Number.isFinite(bgZ))
+        above.push({ z: bgZ, el: bg, pad: selection.has(i.id) ? 5 : 0 });
+      const titleZ = Number.parseInt(node.frameTitle.style.zIndex, 10);
+      if (Number.isFinite(titleZ)) above.push({ z: titleZ, el: node.frameTitle, pad: 0 });
+    } else {
+      const z = Number.parseInt(node.style.zIndex, 10);
+      if (Number.isFinite(z))
+        above.push({ z, el: node, pad: selection.has(i.id) ? 5 : 0 });
+    }
+    if (node.embedHead) {
+      const headZ = Number.parseInt(node.embedHead.style.zIndex, 10);
+      if (Number.isFinite(headZ)) above.push({ z: headZ, el: node.embedHead, pad: 0 });
+    }
+  }
+  const bounds = above.map((entry) => {
+    const r = entry.el.getBoundingClientRect();
+    // Selected cards carry 8px handles centered on their corners; include a
+    // small screen-pixel margin so the whole selection frame stays visible
+    // when the card sits on top of a native window.
+    const p = entry.pad;
+    return {
+      z: entry.z,
+      l: r.left - p,
+      t: r.top - p,
+      r: r.right + p,
+      b: r.bottom + p,
+    };
+  });
   for (const id of directItems.keys()) {
     const i = byId(id),
       node = nodes.get(id);
@@ -886,10 +927,42 @@ function syncDirectRects() {
       top < innerHeight &&
       left + w > 0 &&
       top + h > 0;
-    const key = `${visible ? 1 : 0}:${left},${top},${w},${h}`;
-    if (directRects.get(id) === key) continue;
-    directRects.set(id, key);
-    send("embedDirectRect", { id, x: left, y: top, w, h, visible });
+    const directZ = Number.parseInt(node.style.zIndex, 10) || 0;
+    const occluders = [];
+    if (visible) {
+      const seen = new Set();
+      for (const r of bounds) {
+        if (!(r.z > directZ)) continue;
+        const l = Math.max(left, Math.floor(r.l)),
+          t = Math.max(top, Math.floor(r.t)),
+          rr = Math.min(left + w, Math.ceil(r.r)),
+          bb = Math.min(top + h, Math.ceil(r.b));
+        if (rr <= l || bb <= t) continue;
+        const rect = [l, t, rr, bb],
+          k = rect.join(",");
+        if (seen.has(k)) continue;
+        seen.add(k);
+        occluders.push(rect);
+      }
+      occluders.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3]);
+      if (occluders.length > 96) occluders.length = 96;
+    }
+    const occKey = occluders.map((r) => r.join(",")).join(";");
+    const key = `${visible ? 1 : 0}:${left},${top},${w},${h}:${directZ}:${occKey}`;
+    const prev = directRects.get(id);
+    if (prev?.key === key) continue;
+    const state = { x: left, y: top, w, h, visible, z: directZ, occluders, key };
+    directRects.set(id, state);
+    send("embedDirectRect", {
+      id,
+      x: left,
+      y: top,
+      w,
+      h,
+      visible,
+      z: directZ,
+      occluders,
+    });
   }
 }
 setInterval(syncEmbedVisibility, 250);
@@ -929,8 +1002,12 @@ function makeNode(i) {
     tag.className = "embed-direct-tag";
     tag.textContent = "直接嵌入";
     head.append(dot, app, title, tag);
-    node.append(head);
+    head.dataset.id = i.id;
     node.embedHead = head;
+    // The title bar lives in the world layer alongside the cards so it can
+    // rank above every card (but below annotation titles) even though the
+    // card body keeps its normal layer. Its geometry is synced in place().
+    world.append(head);
     node.embedUI = { img: null, status, bar: null, ready: false };
   } else if (i.type === "embed") {
     content = el("div");
@@ -1096,6 +1173,14 @@ function place(i, node) {
     // Keep unrotated labels above media, separately from their backgrounds.
     transform: isFrame(i) && !i.angle ? "none" : "rotate(" + i.angle + "rad)",
   });
+  if (node.embedHead) {
+    // Header is a world-level sibling, so it must carry world coordinates.
+    // The top offset stays in screen pixels through the inherited --inv.
+    node.embedHead.style.left = i.x - i.w / 2 + "px";
+    node.embedHead.style.top = "calc(" + (i.y - i.h / 2) + "px - 27px * var(--inv))";
+    node.embedHead.style.width = i.w + "px";
+    node.embedHead.classList.toggle("locked", !!i.locked);
+  }
   const c = node.firstElementChild;
   if (i.type === "embed") {
     c.style.transform = "none";
@@ -1140,6 +1225,16 @@ function render() {
       .filter(isFrame)
       .flatMap((i) => i.memberIds),
   );
+  // Stacking scheme inside #world (which is its own stacking context):
+  // base cards 1..n < selected cards < members of selected frames <
+  // direct-embed title bars < annotation frame titles. Ranks come from the
+  // selection's insertion order, so the most recently clicked card is on top.
+  const n = items.length;
+  const selectedRank = new Map([...selection].map((id, rank) => [id, rank]));
+  const selectedBase = n * 10 + 1;
+  const memberBase = n * 11 + 1;
+  const headBase = n * 20 + 1;
+  const titleBase = n * 30 + 1;
   for (const [id, node] of nodes) {
     const i = current.get(id);
     if (
@@ -1151,17 +1246,27 @@ function render() {
       if (node.playback instanceof GifPlayer) node.playback.dispose();
       else node.playback?.pause();
       if (node.preview) forgetPreview(node);
+      node.embedHead?.remove();
       node.remove();
       nodes.delete(id);
     }
   }
   items.forEach((i, index) => {
     const node = nodes.get(i.id) || makeNode(i);
-    node.style.zIndex = isFrame(i) ? "auto" : index + 1;
+    const rank = selectedRank.get(i.id);
     if (isFrame(i)) {
-      node.firstElementChild.style.zIndex = index + 1;
-      node.frameTitle.style.zIndex = items.length + index + 1;
+      node.style.zIndex = "auto";
+      node.firstElementChild.style.zIndex =
+        rank === undefined ? index + 1 : selectedBase + rank;
+      node.frameTitle.style.zIndex = titleBase + index;
+    } else {
+      node.style.zIndex = highlighted.has(i.id)
+        ? memberBase + index
+        : rank !== undefined
+          ? selectedBase + rank
+          : index + 1;
     }
+    if (node.embedHead) node.embedHead.style.zIndex = headBase + index;
     node.classList.toggle("selected", selection.has(i.id));
     node.classList.toggle("frame-member", highlighted.has(i.id));
     node.classList.toggle("locked", !!i.locked);
@@ -1483,7 +1588,7 @@ document.onpointerdown = (e) => {
   if (gesture || pending) return;
   (playmarkDrag ? e.target.closest(".item") : e.target).setPointerCapture(e.pointerId);
   const before = snapshot();
-  let i = byId(Number(e.target.closest(".item")?.dataset.id)),
+  let i = itemAt(e.target),
     mode;
   if (e.target === titlebar && e.button === 0) mode = "titleMove";
   else if (e.button === 2) mode = "right";
@@ -1496,6 +1601,12 @@ document.onpointerdown = (e) => {
   else if (!i) mode = "box";
   else {
     if (!selection.has(i.id)) setSelection(e.shiftKey ? [...chosen(), i] : [i]);
+    else if (!e.shiftKey && [...selection].at(-1) !== i.id) {
+      // Clicking a member of a multi-selection brings that card to the front.
+      selection.delete(i.id);
+      selection.add(i.id);
+      render();
+    }
     mode = e.target.classList.contains("handle")
       ? "handle"
       : keys.has("c")
@@ -1839,7 +1950,7 @@ document.addEventListener("visibilitychange", () => {
 });
 document.ondblclick = (e) => {
   if (e.target === titlebar || e.target.closest(ui) || draw) return;
-  const i = byId(Number(e.target.closest(".item")?.dataset.id));
+  const i = itemAt(e.target);
   if (i?.type === "note") editNote(i);
   else if (isCard(i)) activateCard(i);
   else if (i) focus([i]);
@@ -2458,14 +2569,14 @@ const commands = {
   duplicate: ["创建副本", "Ctrl+D"],
   note: ["注释", "Ctrl+N"],
   files: ["添加文件…", "Ctrl+O"],
-  embed: ["嵌入应用窗口…"],
+  embed: ["嵌入应用窗口…", "Ctrl+Alt+E"],
   link: ["网页链接…", "Ctrl+Shift+K"],
   text: ["文字说明…", "Ctrl+Shift+N"],
   extract: ["另存附件…"],
   editCard: ["编辑内容…"],
   openWeb: ["打开网页"],
-  embedCapture: ["改用实时画面"],
-  embedDirect: ["改为直接放入窗口"],
+  embedCapture: ["改用实时画面", "Ctrl+Alt+C"],
+  embedDirect: ["改为直接放入窗口", "Ctrl+Alt+D"],
   draw: ["绘制", "Ctrl+Shift+D"],
   delete: ["删除", "Delete"],
   onTop: ["总在最前", "Ctrl+Shift+A"],
@@ -2700,7 +2811,7 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
     case "help":
       dialog(
         "帮助",
-        "Ctrl + O 添加任意文件，保存场景时一并打包。\n右键图片、视频、GIF 或文件卡片，选择「另存附件」保存原文件。\n双击附件卡片也可另存。单独拖入场景文件会打开场景。\nCtrl + V 粘贴网址或文字，双击卡片可编辑。\nCtrl + Shift + K 添加网页链接，右键链接可打开网页。\nCtrl + Shift + N 添加文字说明。\n通过「添加 → 嵌入应用窗口…」把已打开的其它程序（包括浏览器）实时嵌入为卡片；窗口比例改变时卡片比例同步更新。\n\n" +
+        "Ctrl + O 添加任意文件，保存场景时一并打包。\n右键图片、视频、GIF 或文件卡片，选择「另存附件」保存原文件。\n双击附件卡片也可另存。单独拖入场景文件会打开场景。\nCtrl + V 粘贴网址或文字，双击卡片可编辑。\nCtrl + Shift + K 添加网页链接，右键链接可打开网页。\nCtrl + Shift + N 添加文字说明。\nCtrl + Alt + E 打开「嵌入应用窗口…」；选中嵌入卡片后，Ctrl + Alt + D 改为直接放入窗口，Ctrl + Alt + C 改用实时画面。\n\n" +
           "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击图像或按空格聚焦，Ctrl + 空格查看全图。\nCtrl + N 添加底层注释框，自动框住所选内容。\n拖动标题可整组移动，双击标题或选中后按 Enter 改名。\nCtrl + 中键拖入注释框可加入分组，拖到框外可移出。按 Esc 取消。\n排列时先排组内素材，再按组排列，注释框自动调整大小。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\n点击播放条右端的倍速，选择视频或 GIF 的播放速度。\nK 播放或暂停，逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\n右键图像或视频选择「用 FFmpeg 转换格式…」，选择目标格式并确认后开始转换。\nCtrl + Shift + P 搜索命令。",
         [["关闭"]],
       );

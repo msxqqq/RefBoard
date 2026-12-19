@@ -17,6 +17,7 @@ use std::{
 use tao::event_loop::EventLoopProxy;
 use windows_sys::Win32::{
     Foundation::HWND,
+    Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn},
     UI::HiDpi::{DPI_AWARENESS_CONTEXT_UNAWARE, SetThreadDpiAwarenessContext},
     UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GWL_STYLE, GetParent, GetWindowLongW, GetWindowPlacement,
@@ -37,6 +38,7 @@ struct State {
     exstyle: i32,
     placement: WINDOWPLACEMENT,
     visible: bool,
+    z: i64,
 }
 
 fn registry() -> &'static Mutex<HashMap<u64, State>> {
@@ -54,6 +56,9 @@ unsafe fn restore(state: &State) {
         if IsWindow(hwnd) == 0 {
             return;
         }
+        // A clipping region applied while embedded must never follow the
+        // window back to its original top-level life.
+        SetWindowRgn(hwnd, null_mut(), 1);
         ShowWindow(hwnd, SW_HIDE);
         SetParent(hwnd, state.original_parent as HWND);
         SetWindowLongW(hwnd, GWL_STYLE, state.style);
@@ -97,6 +102,9 @@ fn watch(id: u64, hwnd_value: usize, owner: usize, proxy: EventLoopProxy<Msg>) {
             return;
         }
         if unsafe { GetParent(hwnd(hwnd_value)) } != owner as HWND {
+            unsafe {
+                SetWindowRgn(hwnd(hwnd_value), null_mut(), 1);
+            }
             remove_state(id);
             let _ = proxy.send_event(Msg::EmbedClosed {
                 id,
@@ -156,6 +164,7 @@ pub fn attach(id: u64, window: u64, owner: usize, proxy: EventLoopProxy<Msg>) ->
         exstyle,
         placement,
         visible: false,
+        z: 0,
     };
 
     // The target must already carry WS_CHILD before SetParent when the owner
@@ -229,11 +238,92 @@ pub fn attach(id: u64, window: u64, owner: usize, proxy: EventLoopProxy<Msg>) ->
     Ok(())
 }
 
+/// A native child window otherwise always paints above the WebView surface.
+/// Cut holes for DOM layers that are ranked above this card (selected cards,
+/// frame members, embed title bars, annotation frame titles) so the normal
+/// RefBoard stacking order is visible even where a native window overlaps it.
+fn apply_region(
+    target: HWND,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    occluders: &[(i32, i32, i32, i32)],
+) {
+    let mut cuts = Vec::new();
+    for &(left, top, right, bottom) in occluders {
+        let left = left.max(x);
+        let top = top.max(y);
+        let right = right.min(x + width);
+        let bottom = bottom.min(y + height);
+        if right > left && bottom > top {
+            cuts.push((left - x, top - y, right - x, bottom - y));
+        }
+    }
+    unsafe {
+        if cuts.is_empty() {
+            SetWindowRgn(target, null_mut(), 1);
+            return;
+        }
+        let region = CreateRectRgn(0, 0, width, height);
+        if region.is_null() {
+            return;
+        }
+        for (left, top, right, bottom) in cuts {
+            let cut = CreateRectRgn(left, top, right, bottom);
+            if !cut.is_null() {
+                CombineRgn(region, region, cut, RGN_DIFF);
+                DeleteObject(cut as _);
+            }
+        }
+        // On success the system owns the region and frees it with the window.
+        if SetWindowRgn(target, region, 1) == 0 {
+            DeleteObject(region as _);
+        }
+    }
+}
+
+/// Keep native windows ordered by their card's effective stacking rank so a
+/// newly selected direct-embedded card also comes in front of the other
+/// directly embedded windows.
+fn order_windows(map: &HashMap<u64, State>) {
+    let mut order: Vec<(i64, u64, HWND)> = map
+        .values()
+        .filter(|state| state.visible)
+        .map(|state| (state.z, state.id, hwnd(state.hwnd)))
+        .collect();
+    order.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    for (_, _, target) in order {
+        unsafe {
+            SetWindowPos(
+                target,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 /// Position the embedded native window in the RefBoard client area. The
 /// coordinates are physical pixels relative to the RefBoard client origin.
 /// When `visible` is false the window is temporarily hidden (menus, dialogs,
-/// off-screen cards), while remaining a child.
-pub fn set_rect(id: u64, x: i32, y: i32, width: i32, height: i32, visible: bool) {
+/// off-screen cards), while remaining a child. `occluders` are physical-pixel
+/// rectangles of higher-ranked DOM layers to cut out of the native window's
+/// region; `z` is the card's effective DOM stacking rank.
+pub fn set_rect(
+    id: u64,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    visible: bool,
+    z: i64,
+    occluders: &[(i32, i32, i32, i32)],
+) {
     let mut map = registry().lock().unwrap();
     let Some(state) = map.get_mut(&id) else {
         return;
@@ -242,7 +332,10 @@ pub fn set_rect(id: u64, x: i32, y: i32, width: i32, height: i32, visible: bool)
     if unsafe { IsWindow(target) } == 0 {
         return;
     }
+    state.z = z;
     if visible {
+        let width = width.max(1);
+        let height = height.max(1);
         unsafe {
             // GDI apps (e.g. WinForms) may stay unpainted after being shown
             // only through SetWindowPos; an explicit ShowWindow lets their
@@ -253,17 +346,20 @@ pub fn set_rect(id: u64, x: i32, y: i32, width: i32, height: i32, visible: bool)
                 HWND_TOP,
                 x,
                 y,
-                width.max(1),
-                height.max(1),
+                width,
+                height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
+        apply_region(target, x, y, width, height, occluders);
+        state.visible = true;
+        order_windows(&map);
     } else if state.visible {
         unsafe {
             ShowWindow(target, SW_HIDE);
         }
+        state.visible = false;
     }
-    state.visible = visible;
 }
 
 pub fn detach(id: u64) {

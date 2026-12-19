@@ -316,12 +316,9 @@ button:focus-visible {
 }
 .embed-head {
   position: absolute;
-  left: 0;
-  top: calc(-27px * var(--inv));
   display: flex;
   align-items: center;
   gap: calc(5px * var(--inv));
-  width: 100%;
   height: calc(26px * var(--inv));
   margin: 0;
   padding: 0 calc(7px * var(--inv));
@@ -337,7 +334,9 @@ button:focus-visible {
   overflow: hidden;
   pointer-events: auto;
   cursor: move;
-  z-index: 4;
+}
+.embed-head.locked {
+  cursor: default;
 }
 .embed-head .embed-name {
   flex: none;
