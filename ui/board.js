@@ -26,7 +26,10 @@ let gesture = null,
   gray = false,
   focusMode = null,
   draw = false,
-  player = null;
+  player = null,
+  visibilityFrame = 0,
+  shownGray = null,
+  shownGrid = -1;
 let mouse = [innerWidth / 2, innerHeight / 2],
   keys = new Set(),
   clipboard = [],
@@ -236,12 +239,18 @@ function view() {
     [x, y] = screen([0, 0]);
   world.style.transform = "translate(" + x + "px," + y + "px) scale(" + z + ")";
   world.style.setProperty("--inv", 1 / z);
-  world.style.filter = gray ? "grayscale(1)" : "";
-  document.body.style.backgroundImage = [
-    "none",
-    "linear-gradient(var(--grid) 1px,transparent 1px),linear-gradient(90deg,var(--grid) 1px,transparent 1px)",
-    "radial-gradient(var(--line) 1px,transparent 1px)",
-  ][grid];
+  if (shownGray !== gray) {
+    shownGray = gray;
+    world.style.filter = gray ? "grayscale(1)" : "";
+  }
+  if (shownGrid !== grid) {
+    shownGrid = grid;
+    document.body.style.backgroundImage = [
+      "none",
+      "linear-gradient(var(--grid) 1px,transparent 1px),linear-gradient(90deg,var(--grid) 1px,transparent 1px)",
+      "radial-gradient(var(--line) 1px,transparent 1px)",
+    ][grid];
+  }
   let step = 50 * z;
   while (step < 12) step *= 5;
   while (step > 160) step /= 5;
@@ -249,6 +258,58 @@ function view() {
   document.body.style.backgroundPosition = x + "px " + y + "px";
   positionPlayer();
   schedulePreviews();
+  schedulePlaybackSettle();
+}
+// Pause decode work that cannot be seen. Native animated images and video
+// elements keep decoding even when they are far outside the viewport, so the
+// camera, window visibility and selection decide which clips may stay active.
+function itemOnScreen(i, margin = 0) {
+  const z = cam[2],
+    [x, y] = screen([i.x, i.y]),
+    sin = Math.abs(Math.sin(i.angle)),
+    cos = Math.abs(Math.cos(i.angle));
+  const rx = ((cos * i.w + sin * i.h) * z) / 2 + margin,
+    ry = ((cos * i.h + sin * i.w) * z) / 2 + margin;
+  return x + rx >= 0 && x - rx <= innerWidth && y + ry >= 0 && y - ry <= innerHeight;
+}
+function settlePlayback() {
+  visibilityFrame = 0;
+  if (!nodes.size) return;
+  const hidden = document.hidden;
+  const focus = single()?.id;
+  // Hysteresis: clips near the edge stay warm through normal zooming and
+  // panning, and only decode work that moves well out of view is released.
+  // Reactivation still requires entering the viewport.
+  const retention = Math.max(innerWidth, innerHeight) * 0.35;
+  for (const [id, node] of nodes) {
+    const i = byId(id);
+    if (!i) continue;
+    // The selected clip remains active so its controls never stop working.
+    const active =
+      !hidden && (id === focus || itemOnScreen(i, node.mediaActive ? retention : 16));
+    node.mediaActive = active;
+    const playback = node.playback;
+    if (playback instanceof GifPlayer) {
+      // Tell the player the current device-pixel footprint so it can prefetch
+      // the lightweight overview proxy only while it is useful, and drop back
+      // to the original when the user zooms in for detail.
+      playback.retarget?.(i, cam[2], devicePixelRatio);
+      playback.setActive?.(active);
+    } else if (playback instanceof HTMLVideoElement) {
+      if (!active) {
+        if (!playback.paused) {
+          node.autoPaused = true;
+          playback.pause();
+        }
+      } else if (node.autoPaused) {
+        node.autoPaused = false;
+        playback.play().catch(() => {});
+      }
+    }
+  }
+}
+function schedulePlaybackSettle() {
+  if (!visibilityFrame) visibilityFrame = requestAnimationFrame(settlePlayback);
 }
 function updateDirty() {
   const value = JSON.stringify(items) !== saved;
@@ -349,7 +410,14 @@ function makeNode(i) {
         mark.hidden = autoplay;
       } else {
         node.playback = content;
-        content.onplay = content.onpause = content.onended = changed;
+        content.onplay = () => {
+          changed();
+          node.startFrameSync?.();
+        };
+        content.onpause = content.onended = () => {
+          changed();
+          node.stopFrameSync?.();
+        };
       }
     }
     if (isVideo) {
@@ -369,12 +437,24 @@ function makeNode(i) {
         if (player === content) syncPlayer();
       };
       if (content.requestVideoFrameCallback) {
-        const onFrame = (_now, metadata) => {
-          if (!node.isConnected) return;
-          if (player === content && !content.paused) syncPlayer(metadata.mediaTime);
-          content.requestVideoFrameCallback(onFrame);
+        let frameId = 0;
+        const stop = () => {
+          if (frameId) content.cancelVideoFrameCallback?.(frameId);
+          frameId = 0;
         };
-        content.requestVideoFrameCallback(onFrame);
+        const onFrame = (_now, metadata) => {
+          frameId = 0;
+          if (!node.isConnected || player !== content || content.paused) return;
+          syncPlayer(metadata.mediaTime);
+          frameId = content.requestVideoFrameCallback(onFrame);
+        };
+        // Only the selected clip needs per-frame UI updates. Leaving 24+ callbacks
+        // registered while nothing reads them just adds main-thread work.
+        node.startFrameSync = () => {
+          if (!frameId && player === content && !content.paused && node.isConnected)
+            frameId = content.requestVideoFrameCallback(onFrame);
+        };
+        node.stopFrameSync = stop;
       }
     }
     function ready() {
@@ -387,7 +467,9 @@ function makeNode(i) {
       render();
     }
     function fallback() {
-      if (!node.isConnected || content !== node.firstElementChild) return;
+      // Native GIF playback swaps the original canvas for an <img>; a failed
+      // GIF still reports its error through the original canvas.
+      if (!node.isConnected || (content !== node.firstElementChild && !gif(i))) return;
       if (isGif || content.src.endsWith("?still")) return failed();
       // Only the display element changes. Save and extract still use the original asset.
       asset.still = true;
@@ -495,14 +577,15 @@ function render() {
   const nextPlayer = nodes.get(single()?.id)?.playback || null;
   if (player !== nextPlayer) {
     closeRates();
+    if (player instanceof HTMLVideoElement) player.closest(".item")?.stopFrameSync?.();
     if (player instanceof GifPlayer) {
       player.selected = false;
       player.releaseIfIdle();
     }
     player = nextPlayer;
-    if (player) {
+    if (player instanceof GifPlayer) {
       const selected = player;
-      if (player instanceof GifPlayer) player.selected = true;
+      player.selected = true;
       prepareFrames(selected, media.get(single().asset))
         .then(() => {
           if (selected === player) syncPlayer();
@@ -510,6 +593,9 @@ function render() {
         .catch((error) => {
           if (selected === player) toast(error.message);
         });
+    } else if (player instanceof HTMLVideoElement) {
+      // Timeline probing starts with the first frame step instead of on click.
+      player.closest(".item")?.startFrameSync?.();
     }
   }
   syncPlayer();
@@ -557,13 +643,24 @@ function addAssets(list, position) {
       new Promise((resolve) => {
         const node = nodes.get(i.id);
         let done = false;
-        const finish = () => {
+    const finish = () => {
           if (done) return;
           done = true;
           clearTimeout(timer);
           const c = node.firstElementChild;
-          const w = c.videoWidth || c.naturalWidth || (gif(i) && c.width),
-            h = c.videoHeight || c.naturalHeight || (gif(i) && c.height);
+          // Native overview GIFs may use a 360px proxy <img>; the logical GIF
+          // dimensions still come from the original timeline/header.
+          const playback = node.playback;
+          const w =
+              (playback instanceof GifPlayer && playback.width) ||
+              c.videoWidth ||
+              c.naturalWidth ||
+              (gif(i) && c.width),
+            h =
+              (playback instanceof GifPlayer && playback.height) ||
+              c.videoHeight ||
+              c.naturalHeight ||
+              (gif(i) && c.height);
           if (isAttachment(i)) {
             i.w = cardWidth;
             i.h = cardHeight;
@@ -628,8 +725,13 @@ function positionPlayer() {
 }
 function togglePlay(v = player) {
   if (!v) return;
-  if (v.paused) v.play().catch(() => toast("媒体无法播放，可右键选择转换格式"));
-  else v.pause();
+  if (v.paused) {
+    if (v instanceof HTMLVideoElement) {
+      const node = v.closest(".item");
+      if (node) node.autoPaused = false;
+    }
+    v.play().catch(() => toast("媒体无法播放，可右键选择转换格式"));
+  } else v.pause();
 }
 async function frameStep(direction) {
   const target = player;
@@ -1127,6 +1229,14 @@ window.onblur = () => {
   endGesture(gesture?.mode === "regroup");
   closeMenus();
 };
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    // rAF is suspended in hidden pages, so release media decoders right away.
+    cancelAnimationFrame(visibilityFrame);
+    visibilityFrame = 0;
+    settlePlayback();
+  } else schedulePlaybackSettle();
+});
 document.ondblclick = (e) => {
   if (e.target === titlebar || e.target.closest(ui) || draw) return;
   const i = byId(Number(e.target.closest(".item")?.dataset.id));
@@ -1231,20 +1341,56 @@ document.onpaste = (e) => {
 function flatten(list, limit, preview = false) {
   return drawLayers(list, limit, preview, false).next().value;
 }
+// Overview GIFs may be showing a 360px proxy. Export and clipboard images must
+// stay at source resolution, so decode the current logical frame from the
+// original GIF for those players only.
+async function gifExportFrames(list) {
+  const frames = new Map();
+  for (const i of list) {
+    const p = nodes.get(i.id)?.playback;
+    if (!(p instanceof GifPlayer) || !p.proxyInUse || typeof ImageDecoder !== "function") continue;
+    try {
+      const response = await fetch(src(i));
+      if (!response.ok) continue;
+      const data = await response.arrayBuffer();
+      const decoder = new ImageDecoder({
+        data,
+        type: "image/gif",
+        preferAnimation: true,
+        transfer: [data],
+      });
+      await decoder.tracks.ready;
+      const count = decoder.tracks.selectedTrack?.frameCount || 1;
+      const frame = await decoder.decode({ frameIndex: clamp(p.index ?? 0, 0, count - 1) });
+      frames.set(i.id, frame.image);
+      decoder.close();
+    } catch {}
+  }
+  return frames;
+}
 // Decode export layers one at a time at the output resolution, even for a
 // cropped image that was off screen when the export started.
 async function pngData(list, limit) {
-  const layers = drawLayers(list, limit, false, true);
-  let step = layers.next();
-  while (!step.done) {
-    const image = new Image();
-    image.src = step.value;
-    await image.decode();
-    step = layers.next(image);
+  const frames = await gifExportFrames(list);
+  try {
+    const layers = drawLayers(list, limit, false, true, frames);
+    let step = layers.next();
+    while (!step.done) {
+      const image = new Image();
+      image.src = step.value;
+      await image.decode();
+      step = layers.next(image);
+    }
+    return step.value.split(",")[1];
+  } finally {
+    for (const frame of frames.values()) {
+      try {
+        frame.close();
+      } catch {}
+    }
   }
-  return step.value.split(",")[1];
 }
-function* drawLayers(list, limit, preview, full) {
+function* drawLayers(list, limit, preview, full, overrides) {
   if (!list.length) return "";
   const b = bounds(list.map(displayRect)),
     scale = Math.min(limit / Math.max(b.w, b.h), preview ? 1 : 2);
@@ -1271,7 +1417,7 @@ function* drawLayers(list, limit, preview, full) {
   g.translate(-b.l, -b.t);
   for (const i of list) {
     const node = sources.get(i.id);
-    let c = node.preview?.image || node.firstElementChild;
+    let c = overrides?.get(i.id) || node.preview?.image || node.firstElementChild;
     let dest = [0, 0, i.w, i.h];
     if (full && node.preview) {
       const [t, r, bottom, l] = i.crop || [0, 0, 0, 0];

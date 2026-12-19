@@ -1,6 +1,77 @@
 use super::*;
 use wry::http::Request;
 
+fn pattern(seed: u8, offset: u64, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| {
+            let pos = offset + i as u64;
+            (pos as u8)
+                .wrapping_mul(37)
+                .wrapping_add(seed.wrapping_mul(101))
+                ^ ((pos >> 8) as u8).wrapping_mul(11)
+        })
+        .collect()
+}
+
+/// Write a minimal valid `.rboard` directly while streaming the payload, so
+/// large-scene tests do not have to hold the archive in memory.
+fn write_pattern_board(path: &Path, assets: &[(&str, &str, u64)], seeds: &[u8]) -> Result<()> {
+    use std::io::{BufWriter, Write};
+    assert_eq!(assets.len(), seeds.len());
+    let infos: Vec<Info> = assets
+        .iter()
+        .enumerate()
+        .map(|(index, (name, ext, size))| Info {
+            id: index as u64 + 1,
+            name: (*name).into(),
+            ext: (*ext).into(),
+            size: *size,
+        })
+        .collect();
+    let items: Vec<serde_json::Value> = infos
+        .iter()
+        .enumerate()
+        .map(|(index, info)| {
+            json!({
+                "id": index + 1, "asset": info.id,
+                "x": index as f64 * 100.0, "y": 0, "w": 320, "h": 180, "angle": 0
+            })
+        })
+        .collect();
+    let header = serde_json::to_vec(&json!({
+        "scene": {"items": items, "camera": [0.0, 0.0, 1.0], "preview": ""},
+        "assets": infos,
+    }))?;
+    let mut file = BufWriter::with_capacity(1 << 20, fs::File::create(path)?);
+    file.write_all(b"RBOARD01")?;
+    file.write_all(&(header.len() as u64).to_le_bytes())?;
+    file.write_all(&header)?;
+    for (index, size) in assets.iter().map(|asset| asset.2).enumerate() {
+        let mut done = 0u64;
+        while done < size {
+            let n = (size - done).min(1 << 20) as usize;
+            file.write_all(&pattern(seeds[index], done, n))?;
+            done += n as u64;
+        }
+    }
+    file.flush()?;
+    Ok(())
+}
+
+/// Two image frames plus extensions; returns the bytes and the offset just
+/// past the first frame's block terminator.
+fn sample_gif() -> (Vec<u8>, usize) {
+    let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00".to_vec();
+    gif.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+    gif.extend_from_slice(&[0x21, 0xf9, 0x04, 0, 0, 0, 0, 0]);
+    let frame = [0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x4c, 0x01, 0];
+    gif.extend_from_slice(&frame);
+    let first_end = gif.len();
+    gif.extend_from_slice(&frame);
+    gif.push(0x3b);
+    (gif, first_end)
+}
+
 #[test]
 fn pur_notes_only_preserve_text_and_resolve_nested_positions() -> Result<()> {
     fn matrix(values: [f64; 9]) -> String {
@@ -258,6 +329,46 @@ fn embedded_frame_index() -> Result<()> {
     let asset = scene::load(&board)?.assets.remove(0);
     store.lock().unwrap().insert(1, asset);
     assert_eq!(original, index()?);
+    Ok(())
+}
+#[test]
+fn uniform_size_fits_the_target_box_without_distortion() -> Result<()> {
+    let mut items: Vec<scene::Item> = serde_json::from_value(json!([
+        {"id":1,"asset":1,"x":0,"y":0,"w":200,"h":100},
+        {"id":2,"asset":2,"x":300,"y":0,"w":60,"h":120},
+        {"id":3,"asset":3,"x":600,"y":0,"w":100,"h":100},
+        {"id":4,"asset":4,"x":900,"y":0,"w":400,"h":200}
+    ]))?;
+    scene::layout(&mut items, &Default::default(), "size");
+    // The first item defines a 200x100 target box. Others are scaled uniformly
+    // to fit inside it, keeping their original width/height ratios.
+    for (item, original) in items
+        .iter()
+        .skip(1)
+        .zip([(60., 120.), (100., 100.), (400., 200.)])
+    {
+        let ratio = item.w / item.h;
+        let original_ratio = original.0 / original.1;
+        assert!(
+            (ratio - original_ratio).abs() < 1e-9,
+            "ratio {ratio} vs {original_ratio}"
+        );
+        assert!(
+            item.w <= 200. + 1e-9 && item.h <= 100. + 1e-9,
+            "{}x{}",
+            item.w,
+            item.h
+        );
+        assert!(
+            (item.w - 200.).abs() < 1e-9 || (item.h - 100.).abs() < 1e-9,
+            "one side should fill the target box: {}x{}",
+            item.w,
+            item.h
+        );
+    }
+    assert_eq!((items[1].w, items[1].h), (50., 100.));
+    assert_eq!((items[2].w, items[2].h), (100., 100.));
+    assert_eq!((items[3].w, items[3].h), (200., 100.));
     Ok(())
 }
 #[test]
@@ -608,5 +719,1225 @@ fn pur_import() -> Result<()> {
         assets.lock().unwrap().len()
     );
     assert!(count > 0);
+    Ok(())
+}
+
+#[test]
+fn shared_board_reads_are_concurrent_and_exact() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let board = dir.path().join("并发.rboard");
+    let sizes = [1_500_000u64, 2_300_000, 777_777];
+    let seeds = [3u8, 17, 91];
+    write_pattern_board(
+        &board,
+        &[
+            ("a.png", "png", sizes[0]),
+            ("b.mp4", "mp4", sizes[1]),
+            ("c.gif", "gif", sizes[2]),
+        ],
+        &seeds,
+    )?;
+    let loaded = scene::load(&board)?;
+    assert_eq!(loaded.copied, 0);
+    assert!(
+        loaded
+            .assets
+            .iter()
+            .all(|asset| matches!(asset.source, Source::Shared(..)))
+    );
+    thread::scope(|scope| {
+        for worker in 0..12u64 {
+            let assets = &loaded.assets;
+            scope.spawn(move || {
+                let mut state = worker.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                for round in 0..40u64 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let index = (state % assets.len() as u64) as usize;
+                    let asset = &assets[index];
+                    let size = asset.info.size;
+                    let (offset, len) = match round % 5 {
+                        0 => (0, size),
+                        1 => (size - 1, 1),
+                        2 => {
+                            let offset = state % size;
+                            (offset, (size - offset).min(1 + (state >> 20) % 80_000))
+                        }
+                        3 => {
+                            let offset = (state % (size / 2)).max(1);
+                            (offset, (size - offset).min(300_000))
+                        }
+                        _ => {
+                            let offset = state % size;
+                            (offset, (1 + (state >> 24) % 4096).min(size - offset))
+                        }
+                    };
+                    let mut data = Vec::new();
+                    asset.copy(offset, len, &mut data).unwrap();
+                    assert_eq!(
+                        data,
+                        pattern(seeds[index], offset, len as usize),
+                        "worker {worker} round {round} asset {index} at {offset}+{len}"
+                    );
+                }
+                // Every worker also streams a whole asset from offset zero. A
+                // shared cursor (as opposed to positional reads) would corrupt
+                // at least some of these transfers.
+                let mut whole = Vec::new();
+                assets[0].copy(0, assets[0].info.size, &mut whole).unwrap();
+                assert_eq!(whole, pattern(seeds[0], 0, sizes[0] as usize));
+            });
+        }
+    });
+    assert!(
+        loaded.assets[0]
+            .copy(sizes[0] - 1, 2, &mut Vec::new())
+            .is_err()
+    );
+    assert!(loaded.assets[0].copy(sizes[0], 0, &mut Vec::new()).is_ok());
+    Ok(())
+}
+
+#[test]
+fn legacy_board_handle_reads_positionally_despite_a_shared_cursor() -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    use std::sync::Mutex;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("converted.mp4");
+    let data = pattern(5, 0, 3 * 1024 * 1024 + 333);
+    fs::write(&path, &data)?;
+    let media = Media {
+        info: Info {
+            id: 1,
+            name: "converted.mp4".into(),
+            ext: "mp4".into(),
+            size: data.len() as u64,
+        },
+        source: Source::Board(Arc::new(Mutex::new(fs::File::open(&path)?)), 0),
+    };
+    // Move the shared cursor away from zero. Reads must use the explicit
+    // offset passed to seek_read and ignore this position.
+    if let Source::Board(file, _) = &media.source {
+        file.lock().unwrap().seek(SeekFrom::Start(123_456))?;
+    }
+    thread::scope(|scope| {
+        for worker in 0..8u64 {
+            let media = &media;
+            let data = &data;
+            scope.spawn(move || {
+                let mut state = worker.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                for _ in 0..24 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let offset = state % (data.len() as u64 - 1);
+                    let len = (1 + (state >> 20) % 300_000).min(data.len() as u64 - offset);
+                    let mut out = Vec::new();
+                    media.copy(offset, len, &mut out).unwrap();
+                    assert_eq!(out, &data[offset as usize..(offset + len) as usize]);
+                }
+                let mut whole = Vec::new();
+                media.copy(0, data.len() as u64, &mut whole).unwrap();
+                assert_eq!(whole, *data);
+            });
+        }
+    });
+    Ok(())
+}
+
+#[test]
+fn large_board_loads_without_copy_and_can_be_replaced_while_loaded() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let dir = tempfile::tempdir()?;
+    let board = dir.path().join("大场景.rboard");
+    let sizes = [17 * 1024 * 1024 + 7u64, 15 * 1024 * 1024 + 13];
+    let seeds = [23u8, 197];
+    let payload: u64 = sizes.iter().sum();
+    write_pattern_board(
+        &board,
+        &[
+            ("large-a.mp4", "mp4", sizes[0]),
+            ("large-b.png", "png", sizes[1]),
+        ],
+        &seeds,
+    )?;
+    assert!(fs::metadata(&board)?.len() > 32 * 1024 * 1024);
+    // Quantify the copy that opening now avoids: a writer that denies delete
+    // sharing forces the compatibility snapshot path for the same archive.
+    let writer = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&board)?;
+    let fallback = std::time::Instant::now();
+    let snapshot = scene::load(&board)?;
+    let fallback_elapsed = fallback.elapsed();
+    assert_eq!(snapshot.copied, payload);
+    eprintln!(
+        "large board ({} MiB payload): fallback snapshot copy took {fallback_elapsed:?}",
+        payload >> 20
+    );
+    drop(writer);
+    drop(snapshot);
+    let started = std::time::Instant::now();
+    let loaded = scene::load(&board)?;
+    let shared_elapsed = started.elapsed();
+    eprintln!(
+        "large board ({} MiB payload): shared open took {:?}",
+        payload >> 20,
+        shared_elapsed
+    );
+    assert_eq!(loaded.copied, 0);
+    assert!(
+        loaded
+            .assets
+            .iter()
+            .all(|asset| matches!(asset.source, Source::Shared(..)))
+    );
+    let verify = |assets: &[Media]| -> Result<()> {
+        for (index, asset) in assets.iter().enumerate() {
+            let seed = seeds[index];
+            let size = sizes[index];
+            let mut at = 0u64;
+            while at < size {
+                let n = (size - at).min(1 << 20) as usize;
+                let mut chunk = Vec::new();
+                asset.copy(at, n as u64, &mut chunk)?;
+                assert_eq!(chunk, pattern(seed, at, n), "asset {index} at {at}");
+                at += n as u64;
+            }
+        }
+        Ok(())
+    };
+    verify(&loaded.assets)?;
+    // Keep the original archive open through clones in a store, just as the
+    // running application does while saving the currently loaded scene.
+    let store = Store::default();
+    for asset in &loaded.assets {
+        store.lock().unwrap().insert(asset.info.id, asset.clone());
+    }
+    // A second generation opened before the replacement must stay valid too.
+    let older = scene::load(&board)?;
+    assert_eq!(older.copied, 0);
+    let next_scene: Scene = serde_json::from_value(json!({
+        "items": [
+            {"id": 1, "asset": 1, "x": 0, "y": 0, "w": 640, "h": 360, "angle": 0.25},
+            {"id": 2, "asset": 2, "x": 700, "y": 0, "w": 640, "h": 360}
+        ],
+        "camera": [12.0, -34.0, 0.75]
+    }))?;
+    let saved = std::time::Instant::now();
+    scene::save(&board, next_scene, &store)?;
+    eprintln!(
+        "replacement save over {} MiB archive while loaded took {:?}",
+        payload >> 20,
+        saved.elapsed()
+    );
+    // Old handles still serve the original bytes; the path holds the new archive.
+    verify(&loaded.assets)?;
+    verify(&older.assets)?;
+    let fresh = scene::load(&board)?;
+    assert_eq!(fresh.copied, 0);
+    assert_eq!(fresh.scene.camera, [12.0, -34.0, 0.75]);
+    verify(&fresh.assets)?;
+    // The old snapshot also survives deletion of the path (FILE_SHARE_DELETE).
+    fs::remove_file(&board)?;
+    verify(&loaded.assets)?;
+    assert!(scene::load(&board).is_err());
+    Ok(())
+}
+
+#[test]
+fn board_falls_back_to_a_private_snapshot_when_shared_open_is_refused() -> Result<()> {
+    use std::io::{Read as _, Seek, SeekFrom, Write as _};
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let dir = tempfile::tempdir()?;
+    let board = dir.path().join("被占用.rboard");
+    let sizes = [1_250_000u64, 333_333];
+    let seeds = [42u8, 7];
+    write_pattern_board(
+        &board,
+        &[("a.png", "png", sizes[0]), ("b.gif", "gif", sizes[1])],
+        &seeds,
+    )?;
+    // A concurrent writer that allows reads but not delete sharing makes the
+    // shared open fail with a sharing violation, exercising the old fallback.
+    let mut writer = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&board)?;
+    let loaded = scene::load(&board)?;
+    assert_eq!(loaded.copied, sizes.iter().sum::<u64>());
+    assert!(
+        loaded
+            .assets
+            .iter()
+            .all(|asset| matches!(asset.source, Source::Shared(..)))
+    );
+    let mut prefix = [0u8; 16];
+    fs::File::open(&board)?.read_exact(&mut prefix)?;
+    let data_start = 16 + u64::from_le_bytes(prefix[8..16].try_into()?);
+    writer.seek(SeekFrom::Start(data_start + 100_000))?;
+    writer.write_all(&[0u8; 64])?;
+    writer.flush()?;
+    // The snapshot must not see the in-place edit made after it was copied.
+    let mut before = Vec::new();
+    loaded.assets[0].copy(90_000, 80_000, &mut before)?;
+    assert_eq!(before, pattern(seeds[0], 90_000, 80_000));
+    drop(writer);
+    // Without the writer, opening shares the archive again and does see the
+    // modified bytes on disk.
+    let again = scene::load(&board)?;
+    assert_eq!(again.copied, 0);
+    let mut after = Vec::new();
+    again.assets[0].copy(90_000, 80_000, &mut after)?;
+    let mut expected = pattern(seeds[0], 90_000, 80_000);
+    expected[10_000..10_064].fill(0);
+    assert_eq!(after, expected);
+    Ok(())
+}
+
+#[test]
+fn serve_keeps_range_head_and_gif_poster_semantics_for_shared_media() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let board = dir.path().join("协议.rboard");
+    let store = Store::default();
+    let video = pattern(77, 0, 4_500_000);
+    let image = pattern(3, 0, 40);
+    let (gif, first_end) = sample_gif();
+    let bad = b"not a gif window".to_vec();
+    let inputs: [(&str, &str, Vec<u8>); 4] = [
+        ("video.mp4", "mp4", video.clone()),
+        ("pic.png", "png", image.clone()),
+        ("anim.gif", "gif", gif.clone()),
+        ("bad.gif", "gif", bad.clone()),
+    ];
+    let mut items = vec![];
+    for (index, (name, ext, bytes)) in inputs.into_iter().enumerate() {
+        let id = index as u64 + 1;
+        let media = Media {
+            info: Info {
+                id,
+                name: name.into(),
+                ext: ext.into(),
+                size: bytes.len() as u64,
+            },
+            source: Source::Bytes(Arc::new(bytes)),
+        };
+        store.lock().unwrap().insert(id, media);
+        items.push(json!({"id": id, "asset": id, "x": 0, "y": 0, "w": 320, "h": 180}));
+    }
+    let scene_data: Scene = serde_json::from_value(json!({"items": items, "camera": [0, 0, 1]}))?;
+    scene::save(&board, scene_data, &store)?;
+    // Replace the store with assets read through the shared archive handle.
+    let loaded = scene::load(&board)?;
+    assert_eq!(loaded.copied, 0);
+    let shared = Store::default();
+    for asset in &loaded.assets {
+        shared.lock().unwrap().insert(asset.info.id, asset.clone());
+    }
+    let get = |uri: &str, range: Option<&str>| -> Result<wry::http::Response<Vec<u8>>> {
+        let mut builder = Request::builder().uri(uri);
+        if let Some(range) = range {
+            builder = builder.header("Range", range);
+        }
+        Ok(serve(builder.body(vec![])?, &shared)?)
+    };
+    // Full body.
+    let res = get("/media/1", None)?;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-type"], "video/mp4");
+    assert_eq!(res.headers()["accept-ranges"], "bytes");
+    assert_eq!(res.headers()["cache-control"], "no-store");
+    assert_eq!(res.headers()["content-length"], video.len().to_string());
+    assert_eq!(res.body(), &video);
+    // Closed, suffix and open-ended ranges.
+    let res = get("/media/1", Some("bytes=10-29"))?;
+    assert_eq!(res.status(), 206);
+    assert_eq!(
+        res.headers()["content-range"],
+        format!("bytes 10-29/{}", video.len())
+    );
+    assert_eq!(res.headers()["content-length"], "20");
+    assert_eq!(res.body(), &video[10..30]);
+    let res = get("/media/1", Some("bytes=-64"))?;
+    assert_eq!(res.status(), 206);
+    assert_eq!(
+        res.headers()["content-range"],
+        format!(
+            "bytes {}-{}/{}",
+            video.len() - 64,
+            video.len() - 1,
+            video.len()
+        )
+    );
+    assert_eq!(res.body(), &video[video.len() - 64..]);
+    let res = get("/media/1", Some("bytes=100-"))?;
+    let capped = 100 + 4 * 1024 * 1024 - 1;
+    assert_eq!(res.status(), 206);
+    assert_eq!(
+        res.headers()["content-range"],
+        format!("bytes 100-{capped}/{}", video.len())
+    );
+    assert_eq!(res.body().len(), 4 * 1024 * 1024);
+    assert_eq!(res.body(), &video[100..100 + 4 * 1024 * 1024]);
+    // Unsatisfiable range.
+    let res = get("/media/2", Some("bytes=40-"))?;
+    assert_eq!(res.status(), 416);
+    assert_eq!(res.headers()["content-range"], "bytes */40");
+    assert!(res.body().is_empty());
+    // HEAD never carries a body but keeps the full length.
+    let head = serve(
+        Request::builder()
+            .method("HEAD")
+            .uri("/media/1")
+            .body(vec![])?,
+        &shared,
+    )?;
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers()["content-length"], video.len().to_string());
+    assert!(head.body().is_empty());
+    // Small full read.
+    let res = get("/media/2", None)?;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.body(), &image);
+    // Concurrent range requests through `serve` and the shared archive.
+    thread::scope(|scope| {
+        for worker in 0..8u64 {
+            let shared = &shared;
+            let video = &video;
+            scope.spawn(move || {
+                for round in 0..12u64 {
+                    let start = (worker * 7919 + round * 104_729) % 3_000_000;
+                    let end = (start + 37_000 + worker * 31).min(video.len() as u64 - 1);
+                    let req = Request::builder()
+                        .uri("/media/1")
+                        .header("Range", format!("bytes={start}-{end}"))
+                        .body(vec![])
+                        .unwrap();
+                    let res = serve(req, shared).unwrap();
+                    assert_eq!(res.status(), 206);
+                    assert_eq!(
+                        res.headers()["content-range"],
+                        format!("bytes {start}-{end}/{}", video.len())
+                    );
+                    assert_eq!(res.body(), &video[start as usize..=end as usize]);
+                }
+            });
+        }
+    });
+    // GIF poster: only the first complete frame plus a trailer is returned.
+    let res = get("/media/3?poster", None)?;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-type"], "image/gif");
+    assert_eq!(res.headers()["accept-ranges"], "bytes");
+    assert_eq!(res.headers()["content-length"], (first_end + 1).to_string());
+    assert_eq!(res.body().len(), first_end + 1);
+    assert_eq!(&res.body()[..first_end], &gif[..first_end]);
+    assert_eq!(res.body().last(), Some(&0x3b));
+    // Poster ignores a Range header, exactly like the old implementation.
+    let res = get("/media/3?poster", Some("bytes=0-1"))?;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.body().len(), first_end + 1);
+    // A stream without a complete first frame keeps the whole window.
+    let res = get("/media/4?poster", None)?;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.body(), &bad);
+    // `poster` on a non-GIF is still treated as a normal full request.
+    let res = get("/media/2?poster", None)?;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.body(), &image);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// GIF overview proxies (src/proxy.rs)
+// ---------------------------------------------------------------------------
+
+/// The proxy cache is process-global, so tests that redirect it run one at a
+/// time. The trim test uses an explicit directory and does not need the lock.
+static PROXY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn proxy_ffmpeg_available() -> bool {
+    std::process::Command::new(crate::media::ffmpeg())
+        .arg("-version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Encode a small real animated GIF for proxy tests using the local FFmpeg.
+/// Returns None when FFmpeg cannot run, so the caller can skip the test.
+fn proxy_input_gif(path: &Path, source: &str) -> Option<Vec<u8>> {
+    let status = std::process::Command::new(crate::media::ffmpeg())
+        .args([
+            "-y",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            source,
+            "-vf",
+            "fps=24,split[s0][s1];[s0]palettegen=max_colors=64[p];[s1][p]paletteuse",
+            "-loop",
+            "0",
+        ])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+fn gif_dimensions(bytes: &[u8]) -> Option<(u16, u16)> {
+    if bytes.len() < 10 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return None;
+    }
+    Some((
+        u16::from_le_bytes([bytes[6], bytes[7]]),
+        u16::from_le_bytes([bytes[8], bytes[9]]),
+    ))
+}
+
+/// Frame delays in centiseconds, parsed just far enough to check the rate of
+/// a generated proxy.
+fn gif_frame_delays(bytes: &[u8]) -> Vec<u16> {
+    fn skip_blocks(bytes: &[u8], mut i: usize) -> usize {
+        loop {
+            let Some(&n) = bytes.get(i) else {
+                return bytes.len();
+            };
+            i += 1 + n as usize;
+            if n == 0 {
+                return i;
+            }
+        }
+    }
+    let mut delays = Vec::new();
+    if bytes.len() < 13 {
+        return delays;
+    }
+    let packed = bytes[10];
+    let mut i = 13
+        + if packed & 0x80 != 0 {
+            6 << (packed & 7)
+        } else {
+            0
+        };
+    let mut delay = 0u16;
+    while i < bytes.len() {
+        match bytes[i] {
+            0x21 => {
+                if bytes.get(i + 1) == Some(&0xf9) && bytes.get(i + 2) == Some(&4) {
+                    delay = u16::from_le_bytes([bytes[i + 4], bytes[i + 5]]);
+                }
+                i = skip_blocks(bytes, i + 2);
+            }
+            0x2c => {
+                if i + 10 > bytes.len() {
+                    break;
+                }
+                let flags = bytes[i + 9];
+                i +=
+                    10 + if flags & 0x80 != 0 {
+                        6 << (flags & 7)
+                    } else {
+                        0
+                    } + 1;
+                i = skip_blocks(bytes, i);
+                delays.push(delay);
+                delay = 0;
+            }
+            _ => break,
+        }
+    }
+    delays
+}
+
+#[test]
+fn gif_proxy_rejects_invalid_profiles_and_non_gif() {
+    let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+    let media = Media {
+        info: Info {
+            id: 1,
+            name: "x.gif".into(),
+            ext: "gif".into(),
+            size: gif.len() as u64,
+        },
+        source: Source::Bytes(Arc::new(gif)),
+    };
+    for bad in [
+        "", "0", "72", "359", "360.0", "720", "abc", "-360", "+360", "360&x=1",
+    ] {
+        assert!(proxy::render(&media, bad).is_err(), "profile {bad:?}");
+    }
+    let png = Media {
+        info: Info {
+            id: 2,
+            name: "x.png".into(),
+            ext: "png".into(),
+            size: 8,
+        },
+        source: Source::Bytes(Arc::new(vec![0u8; 8])),
+    };
+    assert!(proxy::render(&png, "360").is_err());
+    let empty = Media {
+        info: Info {
+            id: 3,
+            name: "empty.gif".into(),
+            ext: "gif".into(),
+            size: 0,
+        },
+        source: Source::Bytes(Arc::new(Vec::new())),
+    };
+    assert!(proxy::render(&empty, "360").is_err());
+}
+
+#[test]
+fn gif_proxy_generates_from_every_source_and_reuses_content_key() -> Result<()> {
+    let _serial = PROXY_TEST_LOCK.lock().unwrap();
+    if !proxy_ffmpeg_available() {
+        eprintln!("skipping gif proxy source test: FFmpeg is unavailable");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let cache = dir.path().join("GifProxy-v1");
+    proxy::use_cache_dir(&cache);
+    proxy::reset_stats();
+    let input_path = dir.path().join("source.gif");
+    let Some(gif) = proxy_input_gif(&input_path, "testsrc2=size=640x360:rate=24:duration=0.4")
+    else {
+        eprintln!("skipping gif proxy source test: FFmpeg could not encode the sample");
+        return Ok(());
+    };
+    let size = gif.len() as u64;
+
+    // 1) File source: its path can go to FFmpeg directly.
+    let from_file = Media::from_path(input_path.clone(), 11)?;
+    assert!(matches!(&from_file.source, Source::File(..)));
+    // 2) Bytes source.
+    let from_bytes = Media {
+        info: Info {
+            id: 22,
+            name: "bytes.gif".into(),
+            ext: "gif".into(),
+            size,
+        },
+        source: Source::Bytes(Arc::new(gif.clone())),
+    };
+    // 3) Legacy Board source (Mutex<File>).
+    let board_gif = dir.path().join("board.gif");
+    fs::write(&board_gif, &gif)?;
+    let from_board = Media {
+        info: Info {
+            id: 33,
+            name: "board.gif".into(),
+            ext: "gif".into(),
+            size,
+        },
+        source: Source::Board(
+            Arc::new(std::sync::Mutex::new(fs::File::open(&board_gif)?)),
+            0,
+        ),
+    };
+    // 4) Shared source from a loaded .rboard archive.
+    let board_path = dir.path().join("proxy.rboard");
+    let store = Store::default();
+    store.lock().unwrap().insert(
+        1,
+        Media {
+            info: Info {
+                id: 1,
+                name: "embedded.gif".into(),
+                ext: "gif".into(),
+                size,
+            },
+            source: Source::Bytes(Arc::new(gif.clone())),
+        },
+    );
+    let scene: Scene = serde_json::from_value(json!({
+        "items": [{"id": 1, "asset": 1, "x": 0, "y": 0, "w": 320, "h": 180}],
+        "camera": [0, 0, 1]
+    }))?;
+    scene::save(&board_path, scene, &store)?;
+    let from_shared = scene::load(&board_path)?.assets.remove(0);
+    assert!(matches!(&from_shared.source, Source::Shared(..)));
+    // 5) Database source from a wrapped PureRef 2 SQLite database.
+    let database = dir.path().join("proxy.db");
+    {
+        let db = rusqlite::Connection::open(&database)?;
+        db.execute_batch("CREATE TABLE images(id INTEGER PRIMARY KEY,data BLOB);")?;
+        db.execute("INSERT INTO images VALUES(1,?)", [&gif])?;
+    }
+    let prefix_len = 4096;
+    let mut sqlite = fs::read(&database)?;
+    let sqlite_size = sqlite.len() as u64;
+    let prefix = sqlite[..prefix_len].to_vec();
+    sqlite[..prefix_len].fill(0);
+    sqlite.extend_from_slice(&prefix);
+    let pur_path = dir.path().join("proxy.pur");
+    fs::write(&pur_path, &sqlite)?;
+    let db = Arc::new(pur::PurFile::new(
+        fs::File::open(&pur_path)?,
+        prefix,
+        sqlite_size,
+    ));
+    let from_database = Media {
+        info: Info {
+            id: 55,
+            name: "db.gif".into(),
+            ext: "gif".into(),
+            size,
+        },
+        source: Source::Database(db, 1, None),
+    };
+
+    let mut first: Option<Vec<u8>> = None;
+    for (label, media) in [
+        ("file", &from_file),
+        ("bytes", &from_bytes),
+        ("board", &from_board),
+        ("shared", &from_shared),
+        ("database", &from_database),
+    ] {
+        let started = std::time::Instant::now();
+        let bytes = proxy::render(media, "360")?;
+        eprintln!(
+            "gif proxy {label}: {} bytes in {:?}",
+            bytes.len(),
+            started.elapsed()
+        );
+        assert!(gif_dimensions(&bytes).is_some(), "{label}");
+        match &first {
+            None => first = Some(bytes),
+            Some(expected) => assert_eq!(&bytes, expected, "{label}"),
+        }
+    }
+    let proxy_bytes = first.unwrap();
+    assert_eq!(gif_dimensions(&proxy_bytes), Some((360, 202)));
+    // One FFmpeg run served five source kinds and five different asset ids.
+    assert_eq!(proxy::generations(), 1);
+    let entries: Vec<_> = fs::read_dir(&cache)?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(
+        entries[0].len() == 72 && entries[0].ends_with("-360.gif"),
+        "{entries:?}"
+    );
+    assert_eq!(fs::read(cache.join(&entries[0]))?, proxy_bytes);
+    Ok(())
+}
+
+#[test]
+fn gif_proxy_concurrent_requests_generate_once() -> Result<()> {
+    let _serial = PROXY_TEST_LOCK.lock().unwrap();
+    if !proxy_ffmpeg_available() {
+        eprintln!("skipping gif proxy concurrency test: FFmpeg is unavailable");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    proxy::use_cache_dir(&dir.path().join("cache"));
+    proxy::reset_stats();
+    let Some(gif) = proxy_input_gif(
+        &dir.path().join("concurrent.gif"),
+        "testsrc2=size=480x270:rate=24:duration=0.5",
+    ) else {
+        eprintln!("skipping gif proxy concurrency test: FFmpeg could not encode the sample");
+        return Ok(());
+    };
+    let media = Media {
+        info: Info {
+            id: 7,
+            name: "concurrent.gif".into(),
+            ext: "gif".into(),
+            size: gif.len() as u64,
+        },
+        source: Source::Bytes(Arc::new(gif)),
+    };
+    let barrier = std::sync::Barrier::new(8);
+    let results: Vec<Vec<u8>> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let media = &media;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    proxy::render(media, "360").unwrap()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    assert_eq!(results.len(), 8);
+    assert!(gif_dimensions(&results[0]).is_some());
+    assert!(results.iter().all(|bytes| bytes == &results[0]));
+    assert_eq!(
+        proxy::generations(),
+        1,
+        "a single leader must run FFmpeg for all concurrent requests"
+    );
+    Ok(())
+}
+
+#[test]
+fn gif_proxy_endpoint_serves_cached_gif_and_recovers_from_damage() -> Result<()> {
+    let _serial = PROXY_TEST_LOCK.lock().unwrap();
+    if !proxy_ffmpeg_available() {
+        eprintln!("skipping gif proxy endpoint test: FFmpeg is unavailable");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let cache = dir.path().join("cache");
+    proxy::use_cache_dir(&cache);
+    proxy::reset_stats();
+    let Some(gif) = proxy_input_gif(
+        &dir.path().join("endpoint.gif"),
+        "testsrc2=size=640x360:rate=24:duration=0.5",
+    ) else {
+        eprintln!("skipping gif proxy endpoint test: FFmpeg could not encode the sample");
+        return Ok(());
+    };
+    let store = Store::default();
+    store.lock().unwrap().insert(
+        42,
+        Media {
+            info: Info {
+                id: 42,
+                name: "endpoint.gif".into(),
+                ext: "gif".into(),
+                size: gif.len() as u64,
+            },
+            source: Source::Bytes(Arc::new(gif.clone())),
+        },
+    );
+    store.lock().unwrap().insert(
+        43,
+        Media {
+            info: Info {
+                id: 43,
+                name: "plain.png".into(),
+                ext: "png".into(),
+                size: 8,
+            },
+            source: Source::Bytes(Arc::new(vec![0u8; 8])),
+        },
+    );
+    let request = |uri: &str| -> Result<wry::http::Response<Vec<u8>>> {
+        Ok(serve(Request::builder().uri(uri).body(vec![])?, &store)?)
+    };
+    let cold = std::time::Instant::now();
+    let first = request("/media/42?proxy=360")?;
+    let cold_elapsed = cold.elapsed();
+    assert_eq!(first.status(), 200);
+    assert_eq!(first.headers()["content-type"], "image/gif");
+    assert_eq!(
+        first.headers()["content-length"],
+        first.body().len().to_string()
+    );
+    assert_eq!(first.headers()["cache-control"], "no-store");
+    let proxy_bytes = first.body().clone();
+    assert_eq!(gif_dimensions(&proxy_bytes), Some((360, 202)));
+    let delays = gif_frame_delays(&proxy_bytes);
+    assert!(delays.len() >= 5, "expected an animated proxy: {delays:?}");
+    assert!(
+        delays.iter().all(|delay| (6..=7).contains(delay)),
+        "15 fps delays: {delays:?}"
+    );
+    assert!(
+        proxy_bytes.windows(11).any(|w| w == b"NETSCAPE2.0"),
+        "the proxy must loop forever"
+    );
+    assert_eq!(proxy::generations(), 1);
+
+    let warm = std::time::Instant::now();
+    let second = request("/media/42?proxy=360")?;
+    let warm_elapsed = warm.elapsed();
+    assert_eq!(second.status(), 200);
+    assert_eq!(second.headers()["content-type"], "image/gif");
+    assert_eq!(second.body(), &proxy_bytes);
+    assert_eq!(proxy::generations(), 1, "warm request must not run FFmpeg");
+
+    // Reloading renumbers asset ids; the content hash still hits the cache.
+    let reloaded = Store::default();
+    reloaded.lock().unwrap().insert(
+        7,
+        Media {
+            info: Info {
+                id: 7,
+                name: "renamed.gif".into(),
+                ext: "gif".into(),
+                size: gif.len() as u64,
+            },
+            source: Source::Bytes(Arc::new(gif.clone())),
+        },
+    );
+    let res = serve(
+        Request::builder().uri("/media/7?proxy=360").body(vec![])?,
+        &reloaded,
+    )?;
+    assert_eq!(res.body(), &proxy_bytes);
+    assert_eq!(
+        proxy::generations(),
+        1,
+        "the cache key must not depend on the asset id"
+    );
+
+    // HEAD reports the proxy size without a body.
+    let head = serve(
+        Request::builder()
+            .method("HEAD")
+            .uri("/media/42?proxy=360")
+            .body(vec![])?,
+        &store,
+    )?;
+    assert_eq!(head.status(), 200);
+    assert_eq!(
+        head.headers()["content-length"],
+        proxy_bytes.len().to_string()
+    );
+    assert!(head.body().is_empty());
+
+    for bad in [
+        "/media/42?proxy=720",
+        "/media/42?proxy=abc",
+        "/media/42?proxy=",
+        "/media/43?proxy=360",
+    ] {
+        assert!(
+            serve(Request::builder().uri(bad).body(vec![])?, &store).is_err(),
+            "{bad}"
+        );
+    }
+
+    // A damaged cache entry is never served: it is replaced by a fresh encode.
+    let entries: Vec<PathBuf> = fs::read_dir(&cache)?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    fs::write(&entries[0], b"damaged cache")?;
+    let repaired = request("/media/42?proxy=360")?;
+    assert_eq!(repaired.status(), 200);
+    assert_eq!(repaired.body(), &proxy_bytes);
+    assert_eq!(proxy::generations(), 2);
+    assert_eq!(fs::read(&entries[0])?, proxy_bytes);
+
+    // A corrupt GIF fails and leaves neither a cache entry nor a temp file.
+    let broken = b"this is not a gif at all".to_vec();
+    store.lock().unwrap().insert(
+        44,
+        Media {
+            info: Info {
+                id: 44,
+                name: "broken.gif".into(),
+                ext: "gif".into(),
+                size: broken.len() as u64,
+            },
+            source: Source::Bytes(Arc::new(broken)),
+        },
+    );
+    assert!(
+        serve(
+            Request::builder().uri("/media/44?proxy=360").body(vec![])?,
+            &store
+        )
+        .is_err()
+    );
+    let leftovers: Vec<String> = fs::read_dir(&cache)?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        leftovers,
+        vec![
+            entries[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        ],
+        "{leftovers:?}"
+    );
+    assert_eq!(proxy::generations(), 3);
+
+    eprintln!(
+        "gif proxy 640x360 -> 360p: cold {cold_elapsed:?}, warm {warm_elapsed:?}, {} bytes",
+        proxy_bytes.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn gif_proxy_limits_concurrent_generations() -> Result<()> {
+    let _serial = PROXY_TEST_LOCK.lock().unwrap();
+    if !proxy_ffmpeg_available() {
+        eprintln!("skipping gif proxy semaphore test: FFmpeg is unavailable");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    proxy::use_cache_dir(&dir.path().join("cache"));
+    proxy::reset_stats();
+    let sizes = [
+        "320x180", "400x224", "480x270", "560x314", "640x360", "720x404",
+    ];
+    let mut media = Vec::new();
+    for (index, size) in sizes.iter().enumerate() {
+        let source = format!("testsrc2=size={size}:rate=24:duration=0.3");
+        let Some(gif) = proxy_input_gif(&dir.path().join(format!("s{index}.gif")), &source) else {
+            eprintln!("skipping gif proxy semaphore test: FFmpeg could not encode samples");
+            return Ok(());
+        };
+        media.push(Media {
+            info: Info {
+                id: index as u64 + 1,
+                name: format!("s{index}.gif"),
+                ext: "gif".into(),
+                size: gif.len() as u64,
+            },
+            source: Source::Bytes(Arc::new(gif)),
+        });
+    }
+    let barrier = std::sync::Barrier::new(media.len());
+    let results: Vec<Vec<u8>> = thread::scope(|scope| {
+        let handles: Vec<_> = media
+            .iter()
+            .map(|media| {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    proxy::render(media, "360").unwrap()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    assert_eq!(results.len(), sizes.len());
+    for bytes in &results {
+        assert_eq!(gif_dimensions(bytes).map(|dims| dims.0), Some(360));
+        assert!(gif_dimensions(bytes).is_some());
+    }
+    assert_eq!(proxy::generations(), sizes.len());
+    let peak = proxy::peak_active();
+    eprintln!(
+        "gif proxy peak concurrent encoders: {peak} (limit {})",
+        proxy::MAX_GENERATORS
+    );
+    assert!(
+        (1..=proxy::MAX_GENERATORS).contains(&peak),
+        "peak {peak} exceeds the generator limit"
+    );
+    Ok(())
+}
+
+#[test]
+fn gif_meta_endpoint_returns_lightweight_timeline() -> Result<()> {
+    if !proxy_ffmpeg_available() {
+        eprintln!("skipping gif meta endpoint test: FFmpeg is unavailable");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let Some(gif) = proxy_input_gif(
+        &dir.path().join("meta.gif"),
+        "testsrc2=size=640x360:rate=24:duration=0.5",
+    ) else {
+        eprintln!("skipping gif meta endpoint test: FFmpeg could not encode the sample");
+        return Ok(());
+    };
+    let store = Store::default();
+    store.lock().unwrap().insert(
+        5,
+        Media {
+            info: Info {
+                id: 5,
+                name: "meta.gif".into(),
+                ext: "gif".into(),
+                size: gif.len() as u64,
+            },
+            source: Source::Bytes(Arc::new(gif.clone())),
+        },
+    );
+    let res = serve(
+        Request::builder().uri("/media/5?meta").body(vec![])?,
+        &store,
+    )?;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-type"], "application/json");
+    assert_eq!(
+        res.headers()["content-length"],
+        res.body().len().to_string()
+    );
+    assert!(
+        res.body().len() < 4096,
+        "the timeline must be small: {} bytes",
+        res.body().len()
+    );
+    let value: serde_json::Value = serde_json::from_slice(res.body())?;
+    assert_eq!(value["width"], 640);
+    assert_eq!(value["height"], 360);
+    assert_eq!(value["loops"], 0);
+    let times: Vec<f64> = value["times"]
+        .as_array()
+        .ok_or("missing times")?
+        .iter()
+        .map(|time| time.as_f64().unwrap())
+        .collect();
+    // Cross-check against an independent GCE scan of the same GIF.
+    let delays: Vec<u32> = gif_frame_delays(&gif)
+        .iter()
+        .map(|&delay| if delay < 2 { 10 } else { u32::from(delay) })
+        .collect();
+    assert!(delays.len() >= 8, "expected an animated GIF: {delays:?}");
+    let mut expected_times = Vec::new();
+    let mut ticks = 0u32;
+    for delay in &delays {
+        expected_times.push(f64::from(ticks) / 100.0);
+        ticks += delay;
+    }
+    assert_eq!(times.len(), expected_times.len(), "{times:?}");
+    for (index, (actual, expected)) in times.iter().zip(&expected_times).enumerate() {
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "time {index}: {actual} vs {expected}"
+        );
+    }
+    let duration = value["duration"].as_f64().ok_or("missing duration")?;
+    assert!((duration - f64::from(ticks) / 100.0).abs() < 1e-9);
+
+    // HEAD reports the same size without a body.
+    let head = serve(
+        Request::builder()
+            .method("HEAD")
+            .uri("/media/5?meta")
+            .body(vec![])?,
+        &store,
+    )?;
+    assert_eq!(head.status(), 200);
+    assert_eq!(
+        head.headers()["content-length"],
+        res.body().len().to_string()
+    );
+    assert!(head.body().is_empty());
+
+    // Invalid GIF data is an error, not an empty timeline.
+    let broken = b"GIF89a\x01\x00\x01\x00\x00\x00\x00BAD".to_vec();
+    store.lock().unwrap().insert(
+        6,
+        Media {
+            info: Info {
+                id: 6,
+                name: "broken.gif".into(),
+                ext: "gif".into(),
+                size: broken.len() as u64,
+            },
+            source: Source::Bytes(Arc::new(broken)),
+        },
+    );
+    assert!(
+        serve(
+            Request::builder().uri("/media/6?meta").body(vec![])?,
+            &store
+        )
+        .is_err()
+    );
+
+    // Unknown query values still serve the original media.
+    let full = serve(
+        Request::builder().uri("/media/5?other").body(vec![])?,
+        &store,
+    )?;
+    assert_eq!(full.status(), 200);
+    assert_eq!(full.body(), &gif);
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires REFBOARD_TEST_BENCH_GIFS pointing at a directory of benchmark GIFs"]
+fn gif_meta_matches_js_timeline_on_benchmark_gifs() -> Result<()> {
+    let dir = env::var_os("REFBOARD_TEST_BENCH_GIFS").ok_or("missing REFBOARD_TEST_BENCH_GIFS")?;
+    let mut paths: Vec<_> = fs::read_dir(&dir)?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "gif"))
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty(), "no GIFs in {dir:?}");
+    for path in paths {
+        let bytes = fs::read(&path)?;
+        let timeline = media::gif_timeline(&bytes)?;
+        println!(
+            "META\t{}\t{}",
+            path.file_name().unwrap().to_string_lossy(),
+            serde_json::to_string(&timeline)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires REFBOARD_TEST_BENCH_GIFS pointing at a directory of benchmark GIFs"]
+fn gif_proxy_cold_and_warm_on_a_benchmark_gif() -> Result<()> {
+    let _serial = PROXY_TEST_LOCK.lock().unwrap();
+    let dir = env::var_os("REFBOARD_TEST_BENCH_GIFS").ok_or("missing REFBOARD_TEST_BENCH_GIFS")?;
+    let path = fs::read_dir(&dir)?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "gif"))
+        .min()
+        .ok_or("no GIFs in benchmark directory")?;
+    let cache = tempfile::tempdir()?;
+    proxy::use_cache_dir(&cache.path().join("GifProxy-v1"));
+    proxy::reset_stats();
+    let media = Media::from_path(path.clone(), 1)?;
+    let cold = std::time::Instant::now();
+    let first = proxy::render(&media, "360")?;
+    let cold_elapsed = cold.elapsed();
+    let warm = std::time::Instant::now();
+    let second = proxy::render(&media, "360")?;
+    let warm_elapsed = warm.elapsed();
+    assert_eq!(first, second);
+    assert_eq!(gif_dimensions(&first).map(|dims| dims.0), Some(360));
+    assert_eq!(proxy::generations(), 1);
+    eprintln!(
+        "gif proxy real {}: source {} bytes -> proxy {} bytes; cold {cold_elapsed:?}, warm {warm_elapsed:?}",
+        path.file_name().unwrap().to_string_lossy(),
+        fs::metadata(&path)?.len(),
+        first.len()
+    );
+
+    let store = Store::default();
+    store.lock().unwrap().insert(1, media);
+    let meta = std::time::Instant::now();
+    let response = serve(
+        Request::builder().uri("/media/1?meta").body(vec![])?,
+        &store,
+    )?;
+    eprintln!(
+        "gif meta real {}: {} bytes in {:?}",
+        path.file_name().unwrap().to_string_lossy(),
+        response.body().len(),
+        meta.elapsed()
+    );
     Ok(())
 }

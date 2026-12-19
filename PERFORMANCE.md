@@ -1,0 +1,180 @@
+# RefBoard 性能优化与修复报告（v0.1.12）
+
+本次优化针对“同一画板内同时播放大量高清 GIF 与视频”时的卡顿、CPU/GPU 高占用和内存暴涨问题（基线 v0.1.11，随 v0.1.12 发布）。结论先说：在 6 核 i5-8400 + GTX 1060 3GB 上，30 个 1920×1080 / 24fps GIF 同时播放从 **2.7 fps 提升到 60 fps**，工作集从 **约 15.6 GB 降到约 0.47 GB**，GPU 从 **90% 降到约 26%**，CPU 从 **32.7% 降到约 12.7%**；30 GIF + 24 个 1080p H.264 视频混播从 **1.7 fps、视频丢帧 40%** 恢复到 **30 fps 视频正常播放、界面交互 59.4 fps、视频丢帧 1.5%**。完整原始报告与复现脚本保存在 `D:\UGit\RefBoard-bench`。
+
+## 0. 本次反馈修复（2026-12-19 上午）
+
+用户反馈的三项问题均已复现、修复并验证：
+
+1. **视频逐帧失效 + 缺 DLL 弹窗**：根因是环境里的 `ffprobe.exe` 是缺少 `libavutil-60.dll` 等依赖的副本；应用改为“选中视频不立即探测、按 `,`/`.` 才首次调用”，于是此时触发系统缺 DLL 弹窗并失败。修复：启动时设置 `SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX`（子进程继承，不再弹系统对话框）；FFprobe 先用 `-version` 静默探测并缓存，失败自动跳过；逐帧时间戳新增 **FFmpeg `framecrc`** 快速回退（只需 FFmpeg，180 帧实测约 107 ms），以及 **`showinfo`** 次级回退；失败只以 toast 提示。已删除损坏的 FFprobe 副本。验证：无 FFprobe 时真实 App 选中视频→逐帧按需加载 180 帧、前进/后退各一帧成功、无弹窗；有有效 FFprobe（`REFBOARD_FFPROBE` 指向 Krita 自带版本）时快路径同样通过 `embedded_frame_index` 测试。
+2. **多选「统一尺寸」拉伸/压缩**：`scene::layout("size")` 原先把所有素材宽高直接设为第一个素材的宽高，忽略各自宽高比。现改为**等比缩放至第一个素材的宽高框内**（`scale = min(target_w / w, target_h / h)`），至少一边贴齐目标框，不改变宽高比；「统一宽度/高度/面积」原本就等比。验证：新单元测试 + 真实 App 用 300×100、100×300、200×200 三个不同比例素材执行统一尺寸 → 结果 300×100、33.33×100、100×100；`app-fixes-test.mjs` 4/4。
+3. **WebView2Loader.dll 打包进 exe**：新增 `vendor/webview2-com-sys`，内嵌官方 x64 `WebView2Loader.dll`，用 `GetProcAddress` 解析 5 个入口；首次使用释放到 `%LOCALAPPDATA%\RefBoard\Runtime\WebView2Loader-0.39.1.dll`（缓存按版本命名，加载前校验字节与内嵌数据一致，损坏时覆盖重写；若 exe 旁已有兼容 DLL 则优先使用）。最终 `RefBoard.exe` 导入表中**不再有 WebView2Loader.dll**，可单独复制运行；发布 zip 不再包含该 DLL。验证：只含单个 exe 的干净目录启动成功、自动释放 loader、WebView2/CDP、视频逐帧与 GIF 播放均正常；在运行时缓存中放入 10 字节损坏文件后再启动，能自动覆盖为正确 160,880 B loader 并正常通过视频 4/4。
+
+## 1. 测试环境与压力语料
+
+- 操作系统：Windows 11 Pro 10.0.26300；CPU：Intel Core i5-8400（6 核 / 6 线程）；内存：32 GB；GPU：NVIDIA GTX 1060 3GB（驱动 32.0.15.8278）。
+- 浏览器内核：Edge / WebView2 159.0.4402.55。
+- 真实 App：`target\release\RefBoard.exe`（窗口 1159×708）；对照基线为同一份 0.1.11 源码加“仅透传 CDP 调试参数”后由相同工具链构建的可执行文件。
+- 压力语料（`D:\UGit\RefBoard-bench\media`，共 245 MiB）：
+  - 30 个 GIF：1920×1080、24 fps、2.5 s、60 帧循环；128 色 palette；共 157.7 MiB。
+  - 24 个 MP4：1920×1080、30 fps、5–7 s、H.264（约 8 Mbps、GOP 30、faststart）；共 88.0 MiB。
+  - 另复制得到 30 / 36 个视频的附加场景，用于确认硬件解码上限。
+- 场景：6 列网格、间距 60 px、`camera` 精确全览；30 GIF 场景 30 项；24 视频场景 24 项；混合场景 54 项（30 GIF + 24 视频）；36 视频场景 36 项。场景与逐素材校验见 `D:\UGit\RefBoard-bench\scenes`。
+- 指标口径：CPU 为 6 逻辑核归一化（100% = 6 核全满）；GPU 为采样到的 GPU 引擎利用率之和（可 >100%；`decode` 为 VideoDecode 引擎）；内存为 App 进程树的 Working Set（均值/峰值）；`steady` 为预热 2.5 s 后的约 5.5 s 稳态窗口，`interact` 为 2.5 s 的连续滚轮缩放窗口；GIF 代理缓存首次为冷、之后为热。
+
+## 2. 根因（基线实测）
+
+1. **GIF 走 `ImageDecoder` + 逐帧绘制全尺寸 canvas，缓存无上限**。每个 1080p / 60 帧 GIF 会被解码器缓存约 0.5 GB 原始帧；30 个 GIF 工作集达到 15–17 GB，GPU 约 90%，主线程每秒只画得出 2–3 帧，`requestAnimationFrame` 间隔 p95 达 384 ms（真实 App）。这是混合场景被拖垮的主因。
+2. **每个 GIF 各自持有 rAF 与全量解码状态**，多 GIF 时重复调度、全量帧常驻；精确控制与普通播放共用昂贵路径。
+3. **视频虽然使用 `<video>` 硬件解码，但被 GIF 拖入同一帧循环**：混合基线中 24 个视频的 `droppedFrames` 达 40.18%；同时每个视频无论是否选中都持续注册 `requestVideoFrameCallback`，选中视频会立即触发 FFprobe 全量时间线探测；离屏与最小化时也不停止。
+4. **`.rboard` 内嵌素材共享一个 `Mutex<File>`**：大量视频 Range 请求与 GIF 读取在服务端被串行化；打开场景时还会把整个归档完整复制到临时文件。
+5. **GIF 首帧 poster 每次固定读 4 MiB**；启动阶段把全部 GIF 完整下载到 JS 再解析，放大加载延迟。
+6. **缩放时无差别反复冻结/解冻**：轻微缩放就触发离屏裁剪，重新载入大量 GIF，导致交互卡顿。
+
+## 3. 优化内容
+
+### 3.1 GIF 播放：原生 `<img>` 动画 + 精确控制双路径
+
+`ui/playback.js` 的 `GifPlayer` 重写为混合状态机：
+
+- 普通 1×、循环、从头播放：使用浏览器原生 `<img>` 动画（Chromium 自己的动画解码/合成路径），**不创建 `ImageDecoder`，不保留帧缓存，canvas 释放为 0×0**；用轻量虚拟时钟与 `?meta` 时间线同步帧索引。
+- 暂停、逐帧、任意 seek、任意倍速、非循环、非 0 起点：切到 `ImageDecoder + canvas` 的精确路径；暂停时先同步把当前 `<img>` 帧画到 canvas 冻结，再异步解码精确帧；离开精确状态后立即关闭 decoder、释放整段帧缓存。
+- 选中 GIF 的逐帧控制、倍速、循环开关、离屏恢复语义均保留；循环边界可在未选中时自动回到原生播放。
+- `item.animate=true` 时忽略已保存的非 0 时间戳（从 0 原生播放），避免重开场景时几十个 GIF 同时落入精确路径。
+
+### 3.2 360p / 15 fps 低清 GIF 代理（CPU 再降约 3 倍）
+
+原生 1080p GIF 解码虽把 GPU/内存/帧率修好，但 30 个 24fps GIF 仍需约 2.5 核 CPU。新增按需低清代理：
+
+- Rust 新端点 `GET /media/<id>?proxy=360`：用现有 FFmpeg（`media::ffmpeg()`）生成 360 宽、15 fps、128 色 GIF，写到 `%LOCALAPPDATA%\RefBoard\GifProxy-v1\{sha256(content)}-360.gif`；最多 3 个并发生成（低于正常优先级）、20 s 超时、内容哈希缓存、单飞合并、512 MiB 预算淘汰、损坏缓存自愈；无 FFmpeg 时返回错误，UI 永久回退原图。
+- `GifPlayer` 在显示长边 ≤ 420 设备像素（约等于概览格子）时，后台 `fetch(...?proxy=360)` 取小文件作为 `Blob`/objectURL；热缓存约 120 ms 内直接以代理起播，冷缓存先原图起播，代理就绪后在下一次循环边界无缝切换。放大超过阈值、暂停、逐帧、倍速、导出时均切回原始高清 GIF。未选中 GIF 恢复播放时从 0 重播，避免批量重建 decoder。
+- 新增 `GET /media/<id>?meta`：返回 GIF 的 `{times,duration,loops,width,height}` JSON（约 358 B），替代启动时下载/解析 30 个 6 MB 原图（约 158 MB）；`?meta` 与旧 `gifTimeline` 在 30 个语料上逐项一致。
+- 导出/剪贴板仍从原 GIF 解码当前逻辑帧（`gifExportFrames`，1920×1080），不会把 360p 代理写进导出结果。概览 JPEG 预览允许使用代理。
+
+### 3.3 视频与全局调度
+
+- 选中视频不再立刻跑 FFprobe；只有按 `,`/`.` 逐帧时才加载 `?frames` 时间线，避免点击就卡住并读取整段视频。
+- 只给当前选中的视频注册 `requestVideoFrameCallback`；其余视频靠 `timeupdate`/`seeked`，减少 24 路视频的每帧 JS 回调。
+- 视口裁剪带滞回：媒体移出视口达到约 35% 视口边距才暂停；重新进入视口才恢复；轻微缩放/平移不抖动。GIF 未被选中且恢复播放时从 0 原生重播；选中项保持位置精确续播。
+- 页面隐藏/最小化时立即暂停所有视频、冻结 GIF、释放 decoder；`visibilitychange` 用同步处理而非依赖被挂起的 rAF。
+- 视频离屏自动暂停并在回到视野后继续；当前选中项保持活动。
+
+### 3.4 Rust I/O 与协议
+
+- `.rboard` 内嵌素材改为只读共享句柄 + `FileExt::seek_read` 定位读取（`Source::Shared`），**零共享锁、零游标竞争**；旧 `Board` 路径（转换视频）也在短锁内复制句柄后无锁定位读。
+- 打开 `.rboard` 不再把整个归档复制到临时文件：共享打开时直接得到只读快照（实测 32 MiB 场景打开 0.25–0.78 ms，旧方式 24.6–87.8 ms）；遇到写者占用自动回退旧快照。
+- 保存时若 Windows 的 `MoveFileExW` 因旧读取句柄拒绝覆盖，依次尝试 NTFS POSIX rename（原子换名，旧句柄继续读旧内容）与备份替换回退，保证“打开时仍可覆盖保存”。
+- GIF poster 改增量读首帧（30 个真实 GIF 共约 3.5 MB，旧路径约 120 MB）。
+- 新增 `?meta` 时间线与 `?proxy=360` 代理的并发控制、缓存与校验；`trim_cache` 同时清理代理缓存。
+- 构建/分发侧：`vendor/webview2-com-sys` 内嵌官方 x64 `WebView2Loader.dll` 并运行时解析入口；`RefBoard.exe` 不再导入或依赖外置 DLL，GNU/MSVC 均只产出单个 exe；发布包只含 exe、README、PERFORMANCE。
+
+## 4. 实测结果
+
+### 4.1 真实应用（WebView2，1159×708）——最终 exe
+
+| 场景 | 指标 | 优化前（0.1.11 基线） | 优化后 | 变化 |
+| --- | --- | ---: | ---: | --- |
+| 30×1080p GIF（热代理） | steady rAF | 2.7 fps（p95 383.9 ms） | **60.0 fps（p95 16.8 ms）** | 22.2× |
+| 30×1080p GIF（热代理） | interact rAF | 2.7 fps | **60.0 fps（p95 16.9 ms）** | 22.2× |
+| 30×1080p GIF（热代理） | CPU 平均 | 32.70% | **12.74%** | -2.57× |
+| 30×1080p GIF（热代理） | GPU 平均 | 90.43% | **25.65%** | -3.53× |
+| 30×1080p GIF（热代理） | 工作集均值 / 峰值 | 15,555 / 17,182 MB | **474.7 / 484.2 MB** | -32.8× / -35.5× |
+| 30×1080p GIF（热代理） | 主线程 Task | 22,079.8 ms / 53.7% | **691.9 ms / 5.2%** | -31.9× |
+| 30×1080p GIF（首次冷缓存） | steady / interact fps | — | 43.9 / 25.2（steady2 57.4） | 首次生成代理 |
+| 30×1080p GIF（首次冷缓存） | CPU / GPU / WS 均值 | — | 39.09% / 5.53% / 666.5 MB（峰 735.2） | 生成结束后切热路径 |
+| 24×1080p H.264（3 次复测） | steady / interact rAF | 30.0 / 59.4 fps（p95 33.5 ms） | **30.0 / 59.4 fps（p95 33.5 ms）** | 持平（视频为 30fps 源） |
+| 24×1080p H.264（3 次复测） | CPU 平均 | 12.31%（复测 23.96%） | **19.95 / 20.57 / 17.32%（均值 19.28%）** | 基本持平（波动） |
+| 24×1080p H.264（3 次复测） | GPU decode | 83.02%（复测 84.32%） | **84.81 / 86.30 / 83.76%（均值 84.96%）** | 基本持平 |
+| 24×1080p H.264（3 次复测） | 视频丢帧 | 0.59% | **1.42 / 1.33 / 1.11%（均值 1.29%）** | 仍 <1.5%，画面流畅 |
+| 24×1080p H.264（3 次复测） | 工作集均值 | 917.4 MB（复测 930.7） | **943.9 / 954.7 / 930.6 MB** | 基本持平 |
+| 54 项混播（热代理） | steady rAF | 1.7 fps（p95 2116.5 ms） | **30.0 fps（p95 33.6 ms）** | 17.6× |
+| 54 项混播（热代理） | interact rAF | 2.3 fps | **59.4 fps（p95 16.9 ms）** | 25.8× |
+| 54 项混播（热代理） | CPU / GPU 平均 | 29.75% / 88.25% | **27.14% / 86.75%（decode 85.55%）** | CPU 略降 |
+| 54 项混播（热代理） | 视频丢帧 | 40.18% | **1.53%** | -26.3× |
+| 54 项混播（热代理） | 工作集均值 / 峰值 | 16,021 / 18,280 MB | **1,042.3 / 1,049.8 MB** | -15.4× / -17.4× |
+| 54 项混播（热代理） | 主线程 Task | 20,362.9 ms / 44.6% | **1,129.2 ms / 8.4%** | -18.0× |
+| 54 项混播（首次冷缓存） | steady / interact fps | — | 26.6 / 24.5（steady2 28.6） | 首次生成代理 |
+| 54 项混播（首次冷缓存） | CPU / GPU / WS 均值 | — | 46.01% / 84.86% / 1,301.0 MB（峰 1,324.9） | 视频丢帧仍仅 1.31% |
+| 30×1080p H.264 | steady / interact fps | 无同场景基线 | 33.0 / 59.1 fps（p95 33.5 ms） | 从 3 次重复运行得到 |
+| 30×1080p H.264 | GPU decode / 丢帧 | — | 99.96% / 11.47% | 接近 NVDEC 上限 |
+| 36×1080p H.264（附加） | steady rAF / 丢帧 | 38.3 fps / 36.41% | 37.7 fps / 36.18% | 硬件上限，未改善 |
+| 36×1080p H.264（附加） | CPU / GPU decode | 22.97% / 99.97% | 30.47% / 99.93% | 基本持平（读数波动） |
+
+视频 CPU 的补充说明：视频路径本身没有引入新增解码；首轮基线 12.31% 是低值异常。用基线 exe 复测一次得到 **23.96%**（GPU decode 84.32%、丢帧 0.59%、主线程 7.0%）；优化版同场景连续 3 次为 **19.95 / 20.57 / 17.32%**，平均值 19.28%，低于基线复测值。三次复测的参数与报告分别为 `app-after-videos.json`、`app-after-videos-r2.json`、`app-after-videos-r3.json`；基线复测为 `app-baseline-videos-r2.json`。主线程 Task 也从 4.8–7.0% 降到 4.7–5.4%。
+
+冷/热缓存说明：冷缓存时 30 个代理由 FFmpeg 后台生成（最多 3 并发，完成后缓存共 30 个文件、6,070,219 B，平均每个约 202 KB；旧原图 157.7 MB）。生成期间先播放原图，因此冷跑会出现 360p 与 1920p 混合、CPU 短暂升至 39–48%、interact 出现 146–200 ms p95；代理生成完毕并切源后，稳态回到 60 fps、CPU 12.74%。第二次打开即为热缓存路径。若系统没有 FFmpeg，则永久回退原生 1080p 播放（60 fps、GPU 3.7%、内存 824 MB，但 CPU 约 44%）。
+
+### 4.2 同源 Chromium（Edge 159）对照
+
+| 场景 | 指标 | 基线 | 优化后（最终 CSS） |
+| --- | --- | ---: | ---: |
+| 30×1080p GIF（1264×781） | steady / interact fps | 2.2 / 2.6 | **60.0 / 60.0** |
+| | steady rAF p95 | 966.8 ms | **16.8 ms** |
+| | CPU / GPU 平均 | 36.41% / 94.12% | **12.86% / 24.28%** |
+| | 工作集均值 / 峰值 | 11,902 / 13,856 MB | **718.8 / 828.8 MB** |
+| 4×1080p GIF（缩放性对照，原生未代理） | steady fps / CPU / WS | 20.7 fps / 25.6% / 2,820 MB | **60.0 fps / 5.1% / 653 MB** |
+| 24×1080p H.264 | steady fps / CPU / GPU decode / dropped | 30.0 / 23.24% / 82.15% / 1.26% | **30.0 / 24.26% / 82.99% / 1.18%** |
+
+不使用 360p 代理、仅原生 1080p `<img>` 时，Edge 30 GIF 为 **59.4 fps / CPU 44.4% / GPU 3.66% / 工作集 824 MB**，interact 34.5 fps；代理方案把 CPU 降到 12.9%、interact 提到 60 fps，GPU 为 24.3%（仍远低于基线 94%）。这是有意的 CPU↔GPU/画质取舍：概览小尺寸优先 CPU 与交互流畅，放大/精确操作自动切回原图。`will-change`/`contain` CSS 提示经对照会增加视频 CPU，最终已移除，`style.css` 与基线保持一致。
+
+### 4.3 微基准与功能验证
+
+- `.rboard` 32 MiB 打开：旧快照复制 24.6–87.8 ms → 共享句柄 0.25–0.78 ms；加载中覆盖保存留旧 Reader 读旧字节、新打开读新字节（测试覆盖）。
+- 真实场景加载（App 探针 loadMs）：30 GIF 1079 → 714 ms（冷缓存 844）；24 视频 1083 → 872 ms；混合 1512 → 1117 ms（冷缓存 1428）。
+- GIF poster 首帧：30 个真实 GIF 首帧共约 3.5 MB（旧每项固定 4 MiB，共约 120 MB）。
+- GIF 代理（gif-01，6.27 MB）：冷生成 1.49–1.98 s，热命中 0.148–0.323 ms，输出 140,817 B（44.5× 小）。
+- `?meta`：gif-01 358 B / 4.7 ms；30 个 GIF 合计 10.7 KB（原图 157.7 MB）；Rust 与 JS 时间线 30/30 一致。
+- Rust 单测：**52 passed / 0 failed / 5 ignored**（`cargo test --release --locked`；含 FFmpeg/FFprobe 的 ignored 项）；日志 `D:\UGit\RefBoard-bench\reports\fix1-test-final.log`。新增覆盖：`framecrc` 时间线解析、`showinfo` 回退解析、「统一尺寸」等比适配。
+- Edge 功能测试：`functional.mjs` **21/21 PASS**（代理起播、放大切回原图、缩小切回代理、暂停/逐帧/seek/倍速/循环、离屏与恢复、导出原分辨率、保存序列化、addAssets 尺寸）；结果 `reports/functional-results.json`。
+- 真实 App 功能测试：`app-functional.mjs` 在最终 exe 上 **10/10 PASS**（30 个 GIF 全部原生+360p 代理、0 decoder；暂停精确帧 1920×1080；逐帧 +1；seek 目标帧；取消选中回原生代理；放大到原图 1920×1080、缩回代理；离屏全部 inactive 且不改变 paused、无 decoder；fit 恢复；代理播放期间导出 PNG）；结果 `reports/app-functional-results.json`、截图 `reports/app-functional-screenshot.jpg`、导出样例 `reports/app-functional-export.png`。
+- 反馈修复回归：`app-fixes-test.mjs` 在无 FFprobe、仅含单个 exe 的干净目录中 **4/4 PASS**（24 视频场景：选中视频时时间线尚未加载→逐帧按需加载 180 帧；前进/后退各一帧；无 FFprobe/缺 DLL 报错；统一尺寸 300×100 目标下 100×300→33.33×100、200×200→100×100）。结果 `reports/app-fixes-results.json`、控制台 `reports/app-fixes-console.txt`。
+- GifPlayer Node 模拟单测 49/49；真实 Edge 3 GIF 冒烟通过（无 decoder/objectURL 泄漏、rAF≈60、`?meta` 优先、`?proxy=360` 未产生整段原图请求）。
+- 真实 App after 矩阵 7 场全部 exit 0，原始报告见 `D:\UGit\RefBoard-bench\reports\app-after-matrix.json`；视频 3 次复测与基线复测见上。
+- **打包验证：见 §6；最终 zip 解压后是“仅单个 exe + 文档”的目录，直接启动、视频逐帧、统一尺寸与 30 GIF 热代理播放均已验证。**
+
+## 5. 已知边界
+
+- **36 个 1080p 视频**已达到 GTX 1060 的 NVDEC 上限（GPU VideoDecode 100%、丢帧约 36.4%）；这是硬件解码吞吐限制，不是 JS/GIF 路径。24 个 1080p 视频稳定 30 fps、丢帧约 1.1–1.4%；30 个视频丢帧 11.5%，取决于显卡/驱动与源帧率。这些视频场景相对基线保持同水平。
+- **冷缓存 GIF 代理**需要 FFmpeg（约 15–25 s 生成 30 个，期间先播放原图，CPU 较高且交互可能掉帧）；代理生成后缓存复用（热启动 CPU/GPU 显著下降）。未安装 FFmpeg 时自动回退原生 1080p 播放：仍是 60 fps、GPU 很低、内存很低，但 CPU 约等于原生解码成本。
+- **非 1× / 暂停 / 逐帧 / seek** 仍使用 `ImageDecoder` 精确路径，选中单个大 GIF 精确播放时有一定内存/CPU 成本（最多一项；未选中/离屏会释放 decoder）。
+- 大画板（≥64 项）默认静态首帧是原有设计；用户选中后按 K 可播放。
+- 实测为单机、非隔离环境下的观测值；CPU 读数受后台进程和硬件调频影响，视频重复运行有 ±3–5 个百分点波动，因此同时给出了重复测量与基线复测。不同 CPU/GPU、GIF 帧率与分辨率会改变绝对数值，但每帧成本与内存的改善方向一致。
+- GIF 代理为 360 宽 / 15 fps / 128 色，概览（约 180–200 px 显示）足够清晰；放大到 >420 设备像素后会在下一循环边界切回原图，不做插值超分。
+- 视频逐帧时间戳优先使用有效的 FFprobe；FFprobe 缺失或损坏时自动改用 FFmpeg（`framecrc` → `showinfo`），只需 FFmpeg 即可，不会弹出系统缺 DLL 对话框；两者都不可用时只显示 toast 提示。
+- 单 exe 首次运行会把内嵌的 `WebView2Loader.dll`（160,880 B，与服务商 0.39.1 官方 x64 版本一致）释放到 `%LOCALAPPDATA%\RefBoard\Runtime\WebView2Loader-0.39.1.dll`；如果 exe 旁已有可加载的旧 DLL，则优先使用旧 DLL。目标机器仍只需系统级 WebView2 运行时。
+
+## 6. 交付与打包
+
+- 可执行文件：`D:\UGit\RefBoard\target\release\RefBoard.exe`（4,386,304 B，SHA-256 `15C7B4E321ACB7DABA9123C32A6E497E290156A46BF700903DA8723E8950A20A`）；**单文件，导入表已无 `WebView2Loader.dll`**。
+- `WebView2Loader.dll` 不再单独分发：其 160,880 B 官方 x64 数据内嵌在 exe 中，并在首次运行时释放到 `%LOCALAPPDATA%\RefBoard\Runtime\WebView2Loader-0.39.1.dll`（实测该文件 SHA-256 `86545B66CDB0603BC26B626FB9AD610CB6E71F28D468F5EA66DF23B03DDA96D5`）；`build.rs` 不再复制 DLL。
+- 分发包：`D:\UGit\RefBoard\dist\RefBoard-v0.1.12-windows-x64.zip`，**仅含 `RefBoard.exe`、`README.md`、`PERFORMANCE.md`**；压缩包与可执行文件的 SHA-256 记录在同目录 `SHA256SUMS.txt`（并见最终交付消息）。
+- 打包验证：新 zip 解压至仅含上述 3 个文件（无 DLL）的干净目录后直接启动：WebView2 正常创建、自动释放内嵌 loader、CDP 可连接；24 视频场景 `app-fixes-test` **4/4**、30 GIF 热代理场景 `app-functional` **10/10**。另在启动前仅含 `RefBoard.exe` 一个文件的 `single-exe-test` 目录完成相同 4/4 + 10/10 验证；结束后进程树均干净退出、无残留。
+
+## 7. 如何复现
+
+构建与测试：
+
+```powershell
+$env:Path = "D:\UGit\llvm-mingw-20260602-ucrt-x86_64\bin;D:\UGit\RefBoard-bench\tools;$env:USERPROFILE\.cargo\bin;$env:Path"
+cargo test --release --locked
+cargo build --release --locked
+```
+
+压测脚本与原始数据在 `D:\UGit\RefBoard-bench`（`scripts/`、`scenes/`、`reports/`、`docs/benchmark.md`）。真实 App 运行示例：
+
+```powershell
+$node = "C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
+& $node D:\UGit\RefBoard-bench\scripts\app-bench.mjs run `
+  --exe D:\UGit\RefBoard\target\release\RefBoard.exe `
+  --scene scenes/stress-gifs.rboard --tag app-after-gifs-warm --scenario gifs
+```
+
+代理缓存在 `%LOCALAPPDATA%\RefBoard\GifProxy-v1`，可安全删除（只影响首次重播的代理生成时间）。
+
+## 8. 主要改动文件
+
+- `ui/playback.js`：混合 GIF 播放、代理/原图自适应、`?meta` 时间线、精确控制状态机。
+- `ui/board.js`：离屏/窗口隐藏调度（带滞回）、视频 lazy ffprobe/rVFC、GIF 导出原图、GIF 尺寸与代理 retarget、播放视图状态。
+- `src/proxy.rs`（新增）：GIF 代理生成/缓存/并发控制/trim；`src/media.rs`：`?meta`、`?proxy=360`、共享句柄定位读、poster 增量读、FFprobe 验证与 FFmpeg 帧时间回退；`src/scene.rs`：零拷贝打开、可覆盖保存、统一尺寸等比适配；`src/preview.rs`：trim 代理；`src/tests.rs`：新测试；`src/main.rs`：`mod proxy`、调试/GPU 参数透传、关闭系统错误弹窗；`README.md`、`PERFORMANCE.md`、`.github/workflows/release.yml`。
+- `vendor/webview2-com-sys`（新增）：内嵌 WebView2Loader、运行时解析 5 个入口；`Cargo.toml` 新增 `[patch.crates-io]` 与 `Win32_System_Diagnostics_Debug` feature；`Cargo.lock` 仅把 `webview2-com-sys` 指向本地路径；`build.rs` 不再复制 `WebView2Loader.dll`。
+- 未改动 `ui/style.css`、`ui/playback.js`（本轮）；`Cargo.toml`/`Cargo.lock` 相比初版优化有上述最小改动。

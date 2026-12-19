@@ -5,10 +5,12 @@ use std::{
     collections::{HashMap, HashSet},
     fs::File,
     io::{BufWriter, Read, Seek, SeekFrom, Write},
+    os::windows::fs::OpenOptionsExt,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 use tempfile::NamedTempFile;
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Item {
@@ -39,6 +41,10 @@ pub struct Loaded {
     pub scene: Scene,
     pub assets: Vec<Media>,
     pub skipped: usize,
+    /// Bytes copied into a private fallback snapshot while opening. Zero means
+    /// the archive is read directly through a shared read-only handle.
+    #[allow(dead_code)]
+    pub copied: u64,
 }
 const MAGIC: &[u8; 8] = b"RBOARD01";
 
@@ -75,7 +81,66 @@ pub fn save(path: &Path, scene: Scene, store: &Store) -> Result<()> {
         out.flush()?;
     }
     temp.as_file().sync_all()?;
-    temp.persist(path)?;
+    persist(temp, path)
+}
+/// Move a finished archive over `path`, replacing an older one.
+///
+/// `NamedTempFile::persist` calls `MoveFileExW`, which refuses to replace a
+/// file that another handle still has open, even when that handle shares
+/// delete access. A loaded scene keeps its archive open for playback and undo,
+/// so saving over the same path needs POSIX rename semantics instead: the
+/// path switches atomically to the new archive while existing readers keep
+/// serving the previous file. NTFS/ReFS support this on Windows 10 1809+.
+fn persist(temp: NamedTempFile, path: &Path) -> Result<()> {
+    let error = match temp.persist(path) {
+        Ok(_) => return Ok(()),
+        Err(error) => error,
+    };
+    if !matches!(error.error.raw_os_error(), Some(5) | Some(32)) {
+        return Err(error.into());
+    }
+    let (file, temp_path) = error.file.keep()?;
+    drop(file);
+    match std::fs::rename(&temp_path, path) {
+        Ok(()) => Ok(()),
+        Err(error) if matches!(error.raw_os_error(), Some(5) | Some(32)) => {
+            replace_by_backup(&temp_path, path).inspect_err(|_| {
+                let _ = std::fs::remove_file(&temp_path);
+            })
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp_path);
+            Err(error.into())
+        }
+    }
+}
+/// Last resort for volumes without POSIX rename semantics (exFAT or some
+/// network shares): move the old archive aside, put the new one in place and
+/// delete the old one. Not atomic, but saving still works where the shared
+/// read handle would otherwise make replacement fail. The previous archive is
+/// restored if the new file cannot be put in place.
+fn replace_by_backup(temp_path: &Path, path: &Path) -> Result<()> {
+    let parent = path.parent().ok_or("目录不可用")?;
+    // Reserve a unique name and remove the placeholder: renaming the open
+    // archive must not be a replace-existing move, which is what fails.
+    let backup_path = {
+        let placeholder = tempfile::Builder::new()
+            .prefix(".refboard-")
+            .suffix(".old")
+            .tempfile_in(parent)?;
+        placeholder.path().to_path_buf()
+    };
+    if let Err(error) = std::fs::rename(path, &backup_path) {
+        return Err(error.into());
+    }
+    if let Err(error) = std::fs::rename(temp_path, path) {
+        // Never lose the archive we just moved aside.
+        let _ = std::fs::rename(&backup_path, path);
+        return Err(error.into());
+    }
+    // Readers that already hold the old archive keep it alive; the name is
+    // released as soon as the last one closes.
+    let _ = std::fs::remove_file(&backup_path);
     Ok(())
 }
 fn header(f: &mut File) -> Result<Header> {
@@ -101,30 +166,77 @@ pub fn load(path: &Path) -> Result<Loaded> {
     if extension(path) == "pur" {
         return import_pur(path);
     }
-    let mut f = File::open(path)?;
+    // Prefer a zero-copy shared read-only handle. Omitting FILE_SHARE_WRITE
+    // keeps the bytes we serve stable, like the old private copy, while
+    // FILE_SHARE_DELETE keeps the archive replaceable or deletable; `persist`
+    // swaps in a new archive with POSIX rename while this handle is still
+    // open. If this open is refused for any reason (e.g. another process holds
+    // a conflicting handle or the filesystem does not support the share
+    // mode), keep the snapshot fallback.
+    match File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(path)
+    {
+        Ok(file) => load_shared(file),
+        Err(_) => load_copied(path),
+    }
+}
+fn load_shared(mut archive: File) -> Result<Loaded> {
     let Header {
-        mut scene,
+        scene,
         assets: info,
-    } = header(&mut f)?;
-    let size = f.metadata()?.len();
-    let mut offset = f.stream_position()?;
-    // Keep an independent backing file for playback and undo. Windows may
-    // refuse an atomic replacement while the original archive is open.
+    } = header(&mut archive)?;
+    let size = archive.metadata()?.len();
+    let data_start = archive.stream_position()?;
+    let available = size.checked_sub(data_start).ok_or("素材目录损坏")?;
+    finish_load(scene, info, Arc::new(archive), data_start, available, 0)
+}
+/// Compatibility fallback: snapshot the payload into an anonymous temp file.
+/// Used when the archive cannot be opened with the restricted share mode, so
+/// opening behaves exactly like the previous implementation in that case.
+fn load_copied(path: &Path) -> Result<Loaded> {
+    let mut archive = File::open(path)?;
+    let Header {
+        scene,
+        assets: info,
+    } = header(&mut archive)?;
+    let size = archive.metadata()?.len();
+    let data_start = archive.stream_position()?;
+    let available = size.checked_sub(data_start).ok_or("素材目录损坏")?;
     let mut backing = tempfile::tempfile()?;
-    let data_start = offset;
-    std::io::copy(
-        &mut std::io::BufReader::with_capacity(1024 * 1024, &mut f),
+    let copied = std::io::copy(
+        &mut std::io::BufReader::with_capacity(1024 * 1024, &mut archive),
         &mut backing,
     )?;
-    let file = Arc::new(Mutex::new(backing));
+    if copied != available {
+        return Err("场景数据不完整".into());
+    }
+    finish_load(scene, info, Arc::new(backing), 0, available, copied)
+}
+fn finish_load(
+    mut scene: Scene,
+    info: Vec<Info>,
+    file: Arc<File>,
+    base: u64,
+    available: u64,
+    copied: u64,
+) -> Result<Loaded> {
     let mut assets = Vec::new();
     let mut seen = HashSet::new();
+    let mut offset = 0u64;
     for entry in info {
-        if entry.id == 0 || !seen.insert(entry.id) || entry.size > size - offset {
+        let Some(end) = offset.checked_add(entry.size) else {
+            return Err("素材目录损坏".into());
+        };
+        if entry.id == 0 || !seen.insert(entry.id) || end > available {
             return Err("素材目录损坏".into());
         }
-        let source = Source::Board(file.clone(), offset - data_start);
-        offset += entry.size;
+        let Some(start) = base.checked_add(offset) else {
+            return Err("素材目录损坏".into());
+        };
+        let source = Source::Shared(file.clone(), start);
+        offset = end;
         assets.push(Media {
             info: entry,
             source,
@@ -145,6 +257,7 @@ pub fn load(path: &Path) -> Result<Loaded> {
         scene,
         assets,
         skipped: 0,
+        copied,
     })
 }
 fn transform(raw: &str) -> Option<[f64; 9]> {
@@ -232,8 +345,6 @@ fn import_pur_notes(conn: &rusqlite::Connection, items: &mut Vec<Item>) -> Resul
 }
 
 fn import_pur(path: &Path) -> Result<Loaded> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
     // Permit atomic replacement but keep the open snapshot immutable. If an
     // editor already holds a write handle, retain the copy-based fallback.
     let mut file = match File::options()
@@ -296,6 +407,7 @@ fn import_pur(path: &Path) -> Result<Loaded> {
         },
         assets,
         skipped,
+        copied: 0,
     })
 }
 
@@ -432,8 +544,12 @@ pub fn layout(items: &mut [Item], selected: &HashSet<u64>, action: &str) -> Vec<
                 i.h = first.1
             }
             "size" => {
-                i.w = first.0;
-                i.h = first.1
+                // Fit inside the first item's box without changing the aspect
+                // ratio. Stretching a portrait into a landscape box (or the
+                // reverse) used to squash every differently-shaped image.
+                let scale = (first.0 / i.w).min(first.1 / i.h);
+                i.w *= scale;
+                i.h *= scale
             }
             "area" => {
                 let scale = (first.0 * first.1 / (i.w * i.h)).sqrt();
@@ -444,4 +560,35 @@ pub fn layout(items: &mut [Item], selected: &HashSet<u64>, action: &str) -> Vec<
         }
     }
     vec![]
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::windows::fs::FileExt};
+
+    #[test]
+    fn backup_replacement_keeps_existing_readers_valid() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("scene.rboard");
+        let temp_path = dir.path().join("scene.new");
+        fs::write(&target, b"old archive")?;
+        fs::write(&temp_path, b"new archive")?;
+        let old = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(&target)?;
+        replace_by_backup(&temp_path, &target)?;
+        assert_eq!(fs::read(&target)?, b"new archive");
+        assert!(!temp_path.exists());
+        let mut bytes = [0u8; 11];
+        old.seek_read(&mut bytes, 0)?;
+        assert_eq!(&bytes, b"old archive");
+        drop(old);
+        let names: Vec<_> = fs::read_dir(&dir)?
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        Ok(())
+    }
 }

@@ -70,6 +70,7 @@ fn directory() -> Option<PathBuf> {
 
 // Tile files and overview bitmaps have independent budgets.
 pub fn trim_cache() {
+    crate::proxy::trim();
     let Some(dir) = directory() else { return };
     tiles::trim(&dir);
     let Ok(entries) = fs::read_dir(dir) else {

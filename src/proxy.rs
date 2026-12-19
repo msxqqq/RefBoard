@@ -1,0 +1,848 @@
+//! On-demand low-resolution GIF proxies for overview playback.
+//!
+//! A board with dozens of 1080p GIFs keeps the WebView decoding many more
+//! pixels than the overview actually shows. This module caches 360-wide,
+//! 15 fps, 128-colour transcodes (made with the same FFmpeg the conversion
+//! feature uses) under `%LOCALAPPDATA%\RefBoard\GifProxy-v1`. The cache name
+//! is the SHA-256 of the source content plus the requested profile, so it
+//! survives `.rboard` id reassignment and deduplicates identical media.
+use crate::{
+    Result,
+    media::{Media, Source},
+};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{Read, Seek, SeekFrom, Write},
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{Arc, Condvar, Mutex, OnceLock, Weak},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALGORITHM, BCryptCloseAlgorithmProvider,
+    BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
+    BCryptOpenAlgorithmProvider,
+};
+
+const PROFILE: &str = "360";
+const PROFILE_WIDTH: u32 = 360;
+const FILTER: &str = "fps=15,scale=360:-2:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle";
+const CACHE_LIMIT: u64 = 512 * 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const MAX_GENERATORS: usize = 3;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+const TEMP_PREFIX: &str = ".tmp-";
+
+#[cfg(test)]
+static CACHE_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn cache_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = CACHE_OVERRIDE.lock().unwrap().clone() {
+        return Some(dir);
+    }
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("RefBoard/GifProxy-v1"))
+}
+
+#[cfg(test)]
+pub(crate) fn use_cache_dir(dir: &Path) {
+    *CACHE_OVERRIDE.lock().unwrap() = Some(dir.to_path_buf());
+}
+
+#[cfg(test)]
+mod stats {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub static GENERATED: AtomicUsize = AtomicUsize::new(0);
+    pub static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    pub static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn reset() {
+        GENERATED.store(0, Ordering::SeqCst);
+        ACTIVE.store(0, Ordering::SeqCst);
+        PEAK.store(0, Ordering::SeqCst);
+    }
+
+    pub fn generated() -> usize {
+        GENERATED.load(Ordering::SeqCst)
+    }
+
+    pub fn peak() -> usize {
+        PEAK.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_stats() {
+    stats::reset();
+}
+
+#[cfg(test)]
+pub(crate) fn generations() -> usize {
+    stats::generated()
+}
+
+#[cfg(test)]
+pub(crate) fn peak_active() -> usize {
+    stats::peak()
+}
+
+/// Only the 360-wide overview profile exists for now. Reject anything else
+/// instead of silently generating a differently sized cache entry.
+fn profile(spec: &str) -> Result<u32> {
+    if spec == PROFILE {
+        Ok(PROFILE_WIDTH)
+    } else {
+        Err("无效的 GIF 代理尺寸".into())
+    }
+}
+
+fn is_gif(bytes: &[u8]) -> bool {
+    bytes.len() > 13 && (bytes.starts_with(b"GIF89a") || bytes.starts_with(b"GIF87a"))
+}
+
+fn read_cache(path: &Path) -> Option<Vec<u8>> {
+    let bytes = fs::read(path).ok()?;
+    is_gif(&bytes).then_some(bytes)
+}
+
+/// Streaming SHA-256 through BCrypt so large GIFs never have to be loaded in
+/// full just to find their cache entry.
+struct Sha256 {
+    handle: BCRYPT_HASH_HANDLE,
+}
+
+impl Sha256 {
+    fn new() -> Result<Self> {
+        let mut algorithm: BCRYPT_ALG_HANDLE = std::ptr::null_mut();
+        let status = unsafe {
+            BCryptOpenAlgorithmProvider(
+                &mut algorithm,
+                BCRYPT_SHA256_ALGORITHM,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status != 0 || algorithm.is_null() {
+            return Err("无法初始化内容哈希".into());
+        }
+        let mut handle: BCRYPT_HASH_HANDLE = std::ptr::null_mut();
+        let status = unsafe {
+            BCryptCreateHash(
+                algorithm,
+                &mut handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                0,
+                0,
+            )
+        };
+        unsafe { BCryptCloseAlgorithmProvider(algorithm, 0) };
+        if status != 0 || handle.is_null() {
+            return Err("无法初始化内容哈希".into());
+        }
+        Ok(Self { handle })
+    }
+
+    fn update(&mut self, data: &[u8]) -> Result<()> {
+        for chunk in data.chunks(u32::MAX as usize) {
+            let status =
+                unsafe { BCryptHashData(self.handle, chunk.as_ptr(), chunk.len() as u32, 0) };
+            if status != 0 {
+                return Err("计算内容哈希失败".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<[u8; 32]> {
+        let mut digest = [0u8; 32];
+        let status = unsafe { BCryptFinishHash(self.handle, digest.as_mut_ptr(), 32, 0) };
+        if status != 0 {
+            return Err("计算内容哈希失败".into());
+        }
+        Ok(digest)
+    }
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { BCryptDestroyHash(self.handle) };
+        }
+    }
+}
+
+/// Identity of a media source for the in-process hash cache. Arc-based sources
+/// use their allocation address plus a `Weak` owner in the entry, so a later
+/// allocation that happens to reuse an address (or a stale weak reference)
+/// can never reuse a hash for different content. File sources include the
+/// path, range, size and modification time.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum HashKey {
+    File {
+        path: PathBuf,
+        start: u64,
+        size: u64,
+        modified: Option<u128>,
+        created: Option<u128>,
+    },
+    Shared {
+        file: usize,
+        start: u64,
+        size: u64,
+    },
+    Board {
+        file: usize,
+        start: u64,
+        size: u64,
+    },
+    Bytes {
+        data: usize,
+        size: u64,
+    },
+    Database {
+        db: usize,
+        id: i64,
+        size: u64,
+        stamp: Option<u64>,
+    },
+}
+
+enum Owner {
+    Shared(Weak<fs::File>),
+    Board(Weak<Mutex<fs::File>>),
+    Bytes(Weak<Vec<u8>>),
+    Database(Weak<crate::pur::PurFile>),
+}
+
+struct CachedHash {
+    digest: [u8; 32],
+    owner: Option<Owner>,
+}
+
+impl CachedHash {
+    fn valid(&self) -> bool {
+        match &self.owner {
+            None => true,
+            Some(Owner::Shared(weak)) => weak.upgrade().is_some(),
+            Some(Owner::Board(weak)) => weak.upgrade().is_some(),
+            Some(Owner::Bytes(weak)) => weak.upgrade().is_some(),
+            Some(Owner::Database(weak)) => weak.upgrade().is_some(),
+        }
+    }
+}
+
+static HASH_CACHE: OnceLock<Mutex<HashMap<HashKey, CachedHash>>> = OnceLock::new();
+
+fn hash_cache() -> &'static Mutex<HashMap<HashKey, CachedHash>> {
+    HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn hash_key(item: &Media) -> Option<HashKey> {
+    fn nanos(time: std::io::Result<SystemTime>) -> Option<u128> {
+        time.ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_nanos())
+    }
+    let size = item.info.size;
+    match &item.source {
+        Source::File(path, start) => {
+            let metadata = fs::metadata(path).ok()?;
+            Some(HashKey::File {
+                path: path.clone(),
+                start: *start,
+                size,
+                modified: nanos(metadata.modified()),
+                created: nanos(metadata.created()),
+            })
+        }
+        Source::Shared(file, start) => Some(HashKey::Shared {
+            file: Arc::as_ptr(file) as usize,
+            start: *start,
+            size,
+        }),
+        Source::Board(file, start) => Some(HashKey::Board {
+            file: Arc::as_ptr(file) as usize,
+            start: *start,
+            size,
+        }),
+        Source::Bytes(data) => Some(HashKey::Bytes {
+            data: Arc::as_ptr(data) as usize,
+            size,
+        }),
+        Source::Database(db, id, stamp) => Some(HashKey::Database {
+            db: Arc::as_ptr(db) as usize,
+            id: *id,
+            size,
+            stamp: *stamp,
+        }),
+    }
+}
+
+fn hash_owner(item: &Media) -> Option<Owner> {
+    match &item.source {
+        Source::File(..) => None,
+        Source::Shared(file, _) => Some(Owner::Shared(Arc::downgrade(file))),
+        Source::Board(file, _) => Some(Owner::Board(Arc::downgrade(file))),
+        Source::Bytes(data) => Some(Owner::Bytes(Arc::downgrade(data))),
+        Source::Database(db, _, _) => Some(Owner::Database(Arc::downgrade(db))),
+    }
+}
+
+/// Content hash with a per-process memo. Hashing a 1080p GIF costs tens of
+/// milliseconds; repeated proxy requests (and the UI's warm-cache race) should
+/// only pay for reading the small cached proxy, not re-hashing the source.
+fn content_hash(item: &Media) -> Result<[u8; 32]> {
+    let key = hash_key(item);
+    if let Some(key) = &key {
+        let cached = {
+            let cache = hash_cache().lock().unwrap();
+            cache
+                .get(key)
+                .filter(|entry| entry.valid())
+                .map(|entry| entry.digest)
+        };
+        if let Some(digest) = cached {
+            return Ok(digest);
+        }
+    }
+    let digest = hash_content(item)?;
+    if let Some(key) = key {
+        let mut cache = hash_cache().lock().unwrap();
+        if cache.len() > 2048 {
+            cache.retain(|_, entry| entry.valid());
+        }
+        cache.insert(
+            key,
+            CachedHash {
+                digest,
+                owner: hash_owner(item),
+            },
+        );
+    }
+    Ok(digest)
+}
+
+fn hash_content(item: &Media) -> Result<[u8; 32]> {
+    let mut sha = Sha256::new()?;
+    let mut buffer = Vec::with_capacity(256 * 1024);
+    let mut offset = 0u64;
+    while offset < item.info.size {
+        let len = (item.info.size - offset).min(256 * 1024) as usize;
+        buffer.clear();
+        item.copy(offset, len as u64, &mut buffer)?;
+        sha.update(&buffer)?;
+        offset += len as u64;
+    }
+    sha.finish()
+}
+
+fn hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn is_cache_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".gif") else {
+        return false;
+    };
+    let Some((hash, profile)) = stem.split_once('-') else {
+        return false;
+    };
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && !profile.is_empty()
+        && profile.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Trim the shared proxy cache to its budget and drop stale temp outputs.
+pub fn trim() {
+    if let Some(dir) = cache_dir() {
+        trim_dir(&dir, CACHE_LIMIT);
+    }
+}
+
+pub(crate) fn trim_dir(dir: &Path, limit: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut cached = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if is_cache_name(&name) {
+            cached.push((
+                meta.modified().unwrap_or(UNIX_EPOCH),
+                meta.len(),
+                entry.path(),
+            ));
+        } else if name.starts_with(TEMP_PREFIX) && name.ends_with(".gif") {
+            // Leftovers from an interrupted encode are removed once old; a
+            // generation running alongside the startup trim must survive.
+            let old = meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= Duration::from_secs(3600));
+            if old {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    cached.sort_unstable_by_key(|(modified, ..)| std::cmp::Reverse(*modified));
+    let mut total = 0u64;
+    for (_, len, path) in cached {
+        total = total.saturating_add(len);
+        if total > limit {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// At most three FFmpeg processes run at once so cold boards do not starve
+/// the UI and playback threads.
+static ACTIVE_SLOTS: Mutex<usize> = Mutex::new(0);
+static SLOT_READY: Condvar = Condvar::new();
+
+struct Slot;
+
+fn acquire_slot() -> Slot {
+    let mut active = ACTIVE_SLOTS.lock().unwrap();
+    while *active >= MAX_GENERATORS {
+        active = SLOT_READY.wait(active).unwrap();
+    }
+    *active += 1;
+    #[cfg(test)]
+    {
+        stats::ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        stats::PEAK.fetch_max(*active, std::sync::atomic::Ordering::SeqCst);
+    }
+    Slot
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        stats::ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        *ACTIVE_SLOTS.lock().unwrap() -= 1;
+        SLOT_READY.notify_one();
+    }
+}
+
+/// One in-flight generation per content key. Concurrent requests for the same
+/// GIF wait for the leader and then read the finished cache entry instead of
+/// starting a second FFmpeg.
+#[derive(Default)]
+struct Flight {
+    state: Mutex<FlightState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct FlightState {
+    done: bool,
+    ok: bool,
+}
+
+static FLIGHTS: OnceLock<Mutex<HashMap<String, Arc<Flight>>>> = OnceLock::new();
+
+fn flights() -> &'static Mutex<HashMap<String, Arc<Flight>>> {
+    FLIGHTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn single_flight(key: &str, path: &Path, build: impl FnOnce() -> Result<()>) -> Result<()> {
+    if read_cache(path).is_some() {
+        return Ok(());
+    }
+    let (flight, leader) = {
+        let mut map = flights().lock().unwrap();
+        match map.get(key) {
+            Some(existing) => (existing.clone(), false),
+            None => {
+                let flight = Arc::new(Flight::default());
+                map.insert(key.to_owned(), flight.clone());
+                (flight, true)
+            }
+        }
+    };
+    if !leader {
+        let mut state = flight.state.lock().unwrap();
+        while !state.done {
+            state = flight.ready.wait(state).unwrap();
+        }
+        return if state.ok {
+            Ok(())
+        } else {
+            Err("GIF 代理生成失败".into())
+        };
+    }
+    // Always release followers and the key, including on an unwind.
+    struct Finish<'a> {
+        key: &'a str,
+        flight: &'a Flight,
+    }
+    impl Drop for Finish<'_> {
+        fn drop(&mut self) {
+            {
+                let mut map = flights().lock().unwrap();
+                map.remove(self.key);
+            }
+            let mut state = self.flight.state.lock().unwrap();
+            state.done = true;
+            self.flight.ready.notify_all();
+        }
+    }
+    let finish = Finish {
+        key,
+        flight: &flight,
+    };
+    // Another flight (or instance) may have filled the cache between the
+    // initial check and this thread claiming leadership.
+    let outcome = if path.exists() {
+        if read_cache(path).is_some() {
+            Ok(())
+        } else {
+            // A corrupt cache entry must not be served or preserved.
+            let _ = fs::remove_file(path);
+            build()
+        }
+    } else {
+        build()
+    };
+    if outcome.is_ok() {
+        flight.state.lock().unwrap().ok = true;
+    }
+    drop(finish);
+    outcome
+}
+
+fn ffmpeg_command(input: &Path, output: &Path) -> Command {
+    let mut command = Command::new(crate::media::ffmpeg());
+    // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS: a cold board can start
+    // several encoders, and they must not compete with playback or the UI.
+    command
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .args([
+            "-y",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-threads",
+            "2",
+            "-i",
+        ])
+        .arg(input)
+        .args(["-vf", FILTER, "-loop", "0", "-threads", "2"])
+        .arg(output);
+    command
+}
+
+fn wait_timeout(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("GIF 代理生成超时".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        }
+    }
+}
+
+fn run_ffmpeg(input: &Path, output: &Path) -> Result<()> {
+    // stderr goes to an anonymous file: `-loglevel error` stays small, and a
+    // file cannot fill up and block FFmpeg the way an unread pipe would.
+    let mut log = tempfile::tempfile()?;
+    let log_child = log.try_clone()?;
+    let mut command = ffmpeg_command(input, output);
+    command.stderr(Stdio::from(log_child));
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return Err(format!("无法启动 FFmpeg：{error}").into()),
+    };
+    let status = wait_timeout(&mut child, TIMEOUT)?;
+    if !status.success() {
+        let mut bytes = Vec::new();
+        let _ = log.seek(SeekFrom::Start(0));
+        let _ = (&mut log).take(4096).read_to_end(&mut bytes);
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(format!(
+                "FFmpeg 无法生成 GIF 代理（{}）",
+                status.code().unwrap_or(-1)
+            )
+            .into());
+        }
+        return Err(format!("FFmpeg 无法生成 GIF 代理：{text}").into());
+    }
+    Ok(())
+}
+
+/// Atomically install a finished temp file at `path`. The normal path is
+/// MoveFileEx; if another reader briefly holds the target, fall back to the
+/// POSIX rename used by `scene::save` and otherwise accept a valid entry that
+/// a concurrent instance already installed.
+fn install(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    match temp.persist(path) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let temp = error.file;
+            let (file, temp_path) = temp.keep()?;
+            drop(file);
+            match fs::rename(&temp_path, path) {
+                Ok(()) => Ok(()),
+                Err(rename_error) => {
+                    let _ = fs::remove_file(&temp_path);
+                    if read_cache(path).is_some() {
+                        Ok(())
+                    } else {
+                        Err(rename_error.into())
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn generate(item: &Media, dir: &Path, cache_path: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    // Embedded sources (Shared/Board/Bytes/Database) need a real seekable file
+    // for FFmpeg; plain File sources can be passed straight through.
+    let mut temporary;
+    let input = match &item.source {
+        Source::File(path, 0) if path.is_file() => path.as_path(),
+        _ => {
+            temporary = tempfile::Builder::new()
+                .prefix(".refboard-proxy-in-")
+                .suffix(".gif")
+                .tempfile()?;
+            item.copy(0, item.info.size, &mut temporary)?;
+            temporary.flush()?;
+            temporary.path()
+        }
+    };
+    let output = tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .suffix(".gif")
+        .tempfile_in(dir)?;
+    {
+        let _slot = acquire_slot();
+        #[cfg(test)]
+        stats::GENERATED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        run_ffmpeg(input, output.path())?;
+    }
+    let bytes = fs::read(output.path())?;
+    if !is_gif(&bytes) {
+        return Err("FFmpeg 未生成有效的 GIF 代理".into());
+    }
+    output.as_file().sync_all()?;
+    install(output, cache_path)
+}
+
+/// Return the cached 360-wide GIF proxy for `spec`, generating it on demand.
+pub fn render(item: &Media, spec: &str) -> Result<Vec<u8>> {
+    let width = profile(spec)?;
+    if item.info.ext != "gif" {
+        return Err("仅 GIF 支持低清代理".into());
+    }
+    if item.info.size == 0 {
+        return Err("GIF 数据为空".into());
+    }
+    let dir = cache_dir().ok_or("GIF 代理缓存目录不可用")?;
+    let key = format!("{}-{width}.gif", hex(&content_hash(item)?));
+    let cache = dir.join(&key);
+    if let Some(bytes) = read_cache(&cache) {
+        return Ok(bytes);
+    }
+    single_flight(&key, &cache, || generate(item, &dir, &cache))?;
+    read_cache(&cache).ok_or_else(|| "GIF 代理缓存不可用".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::Info;
+
+    #[test]
+    fn ffmpeg_arguments_match_the_360_profile() {
+        let command = ffmpeg_command(Path::new("in.gif"), Path::new("out.gif"));
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-y",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-threads",
+                "2",
+                "-i",
+                "in.gif",
+                "-vf",
+                FILTER,
+                "-loop",
+                "0",
+                "-threads",
+                "2",
+                "out.gif",
+            ]
+        );
+        assert_eq!(
+            FILTER,
+            "fps=15,scale=360:-2:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
+        );
+        assert_eq!(args.iter().filter(|arg| *arg == "-threads").count(), 2);
+        assert_eq!(PROFILE, "360");
+        assert_eq!(PROFILE_WIDTH, 360);
+        assert_eq!(TIMEOUT, Duration::from_secs(20));
+        assert!((2..=3).contains(&MAX_GENERATORS));
+    }
+
+    #[test]
+    fn only_the_360_profile_is_accepted() {
+        assert_eq!(profile("360").unwrap(), 360);
+        for bad in ["", "0", "72", "359", "360.0", "720", "abc", "-360", "+360"] {
+            assert!(profile(bad).is_err(), "profile {bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn cache_names_are_hash_plus_profile() {
+        let hash = "0123456789abcdef".repeat(4);
+        assert!(is_cache_name(&format!("{hash}-360.gif")));
+        assert!(!is_cache_name(&format!("{hash}.gif")));
+        assert!(!is_cache_name(&format!("{hash}-.gif")));
+        assert!(!is_cache_name(&format!("{hash}-x.gif")));
+        assert!(!is_cache_name(&format!("{}-360.gif", &hash[..63])));
+        assert!(!is_cache_name(&format!("{}-360.gif", hash.to_uppercase())));
+        assert!(!is_cache_name(&format!(".tmp-{}-360.gif", &hash[..8])));
+        assert!(!is_cache_name(&format!("{hash}-360.gif.tmp")));
+    }
+
+    #[test]
+    fn sha256_matches_known_vectors() {
+        let mut sha = Sha256::new().unwrap();
+        sha.update(b"abc").unwrap();
+        assert_eq!(
+            hex(&sha.finish().unwrap()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let mut sha = Sha256::new().unwrap();
+        sha.update(b"").unwrap();
+        assert_eq!(
+            hex(&sha.finish().unwrap()),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        // Chunked updates must match a single update.
+        let data: Vec<u8> = (0..200_000u32).map(|n| (n >> 3) as u8).collect();
+        let mut whole = Sha256::new().unwrap();
+        whole.update(&data).unwrap();
+        let mut split = Sha256::new().unwrap();
+        for chunk in data.chunks(777) {
+            split.update(chunk).unwrap();
+        }
+        assert_eq!(whole.finish().unwrap(), split.finish().unwrap());
+    }
+
+    #[test]
+    fn hash_cache_is_validated_by_source_identity() -> Result<()> {
+        let data = Arc::new(b"first content".to_vec());
+        let media = Media {
+            info: Info {
+                id: 1,
+                name: "a.gif".into(),
+                ext: "gif".into(),
+                size: data.len() as u64,
+            },
+            source: Source::Bytes(data.clone()),
+        };
+        let first = content_hash(&media)?;
+        assert_eq!(content_hash(&media)?, first, "same source reuses the hash");
+        let weak = Arc::downgrade(&data);
+        drop(media);
+        drop(data);
+        assert!(weak.upgrade().is_none());
+        // A fresh allocation (possibly at the same address) must never reuse
+        // the old hash: the cached entry's Weak owner is dead.
+        let data = Arc::new(b"second content".to_vec());
+        let media = Media {
+            info: Info {
+                id: 2,
+                name: "b.gif".into(),
+                ext: "gif".into(),
+                size: data.len() as u64,
+            },
+            source: Source::Bytes(data),
+        };
+        assert_ne!(content_hash(&media)?, first);
+        Ok(())
+    }
+
+    #[test]
+    fn trim_removes_oldest_entries_and_stale_temps() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let now = SystemTime::now();
+        let write = |age_secs: u64, name: &str, len: usize| -> Result<()> {
+            let path = dir.path().join(name);
+            fs::write(&path, vec![0u8; len])?;
+            let file = fs::File::options().write(true).open(&path)?;
+            file.set_modified(now - Duration::from_secs(age_secs))?;
+            Ok(())
+        };
+        let hash = |c: char| c.to_string().repeat(64);
+        write(300, &format!("{}-360.gif", hash('a')), 400)?;
+        write(200, &format!("{}-360.gif", hash('b')), 200)?;
+        write(100, &format!("{}-360.gif", hash('c')), 300)?;
+        write(7200, ".tmp-stale.gif", 10)?;
+        write(0, ".tmp-fresh.gif", 10)?;
+        write(50, "other.txt", 10)?;
+        write(60, "not-a-cache.gif", 10)?;
+        trim_dir(dir.path(), 450);
+        assert!(dir.path().join(format!("{}-360.gif", hash('c'))).exists());
+        assert!(!dir.path().join(format!("{}-360.gif", hash('a'))).exists());
+        assert!(!dir.path().join(format!("{}-360.gif", hash('b'))).exists());
+        assert!(!dir.path().join(".tmp-stale.gif").exists());
+        assert!(dir.path().join(".tmp-fresh.gif").exists());
+        assert!(dir.path().join("other.txt").exists());
+        assert!(dir.path().join("not-a-cache.gif").exists());
+        // A generous limit removes nothing else, and a missing directory is fine.
+        trim_dir(dir.path(), 1 << 30);
+        assert!(dir.path().join(format!("{}-360.gif", hash('c'))).exists());
+        trim_dir(&dir.path().join("missing"), 0);
+        Ok(())
+    }
+}

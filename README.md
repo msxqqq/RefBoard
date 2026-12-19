@@ -8,7 +8,7 @@ RefBoard 是一款 Windows **参考素材管理软件**。你可以把图片、�
 
 1. 下载名称以 `windows-x64.zip` 结尾的程序包，解压后运行 `RefBoard.exe`。如果系统缺少 [Microsoft Edge WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)，请先安装。
 2. 拖入素材，或右键选择「添加」。粘贴网址可创建链接卡片，粘贴文字可创建说明卡片。双击卡片可编辑，右键链接可打开网页。
-3. 框选相关素材，按 `Ctrl+N` 添加注释框。双击标题改名，拖动标题移动整组。按 `Ctrl+P` 自动排列，嵌套的子组会分别紧密排列，注释框随内容缩放。
+3. 框选相关素材，按 `Ctrl+N` 添加注释框。双击标题改名，拖动标题移动整组。按 `Ctrl+P` 自动排列，嵌套的子组会分别紧密排列，注释框随内容缩放。「统一宽度」「统一高度」「统一尺寸」「统一面积」都会保持素材宽高比、不会拉伸图像；「统一尺寸」以第一个素材的宽高为目标框，其余素材等比缩放至框内。
 4. 按 `Ctrl+S` 保存为 `.rboard` 场景。文件随场景打包，网页链接只保存地址和标题。再次打开场景时可直接取回内嵌文件。
 
 ## 从 PureRef 导入
@@ -23,6 +23,8 @@ RefBoard 是一款 Windows **参考素材管理软件**。你可以把图片、�
 - 内置 TGA 和 PSD 预览。TGA 支持常见的真彩色、灰度及 RLE 压缩。PSD 读取文件中的合成图，支持常见的 RGB 和灰度文件。请在 Photoshop 保存时开启「最大兼容性」。不单独导入或编辑图层。
 - MP4、WebM 等视频在 WebView2 支持相应编码时可以直接播放。遇到无法播放的 AVI、MOV、MKV、WMV、FLV、MPEG 等视频，会尝试用 FFmpeg 提取首帧，右键可手动转换为 MP4。
 - EXR、JPEG 2000、JPEG XL、DDS 等扩展图片格式会尝试使用 FFmpeg。扩展格式预览的长边最多 4096 像素。解码失败或缺少所需组件时，文件仍能作为附件保存。预览不会替换原附件，使用「另存附件」可取回原文件。
+- 多张高清 GIF 同时播放时，普通播放会改用后台生成并缓存的 360 像素宽、15 fps 低清循环代理，以大幅降低 CPU、GPU 与内存占用；放大查看、暂停、逐帧、倍速和非循环播放仍使用原始 GIF 精确解码。代理需要 FFmpeg，未安装时会自动回退为原图播放。导出和复制始终从原 GIF 取当前帧，不受代理分辨率影响。
+- 首次播放多个高清 GIF 时，生成代理约需十余秒（运行期间先播放原图，代理就绪后自动切换）；之后命中磁盘缓存即可直接从低清代理起播。
 
 ## 大型画板
 
@@ -30,7 +32,11 @@ RefBoard 是一款 Windows **参考素材管理软件**。你可以把图片、�
 
 首次指向或放大超大图片时，程序会优先读取相应画面，等预览加载完、操作暂停后才为关注过的图片生成高清分块。已有分块会复用。首次快速放到原图比例仍可能短暂等待。包含 64 项及以上的画板默认以静态首帧显示未设置播放状态的 GIF，选中后按 `K` 可以播放。
 
+播放时会自动暂停离屏或最小化窗口中的 GIF 与视频解码；重新回到视野后，未选中的 GIF 会从头继续播放，选中的 GIF 和视频会从原位置恢复。对大量高清 GIF/视频的画板，概览播放只解码当前实际显示所需的像素。
+
 本地预览存储在 `%LOCALAPPDATA%\RefBoard\Thumbnails-v1`。启动时会清理超出 768 MiB 的缩略图和中等分辨率预览。另有最多 4 GiB 的高清分块缓存（`.rbt`），其中可能包含原始分辨率的图像内容。磁盘剩余空间不足 6 GiB 时会跳过新分块的生成。关闭程序后可删除这个目录，原文件和画板不受影响。导出和另存附件仍使用源素材。
+
+低清 GIF 播放代理存储在 `%LOCALAPPDATA%\RefBoard\GifProxy-v1`（最多 512 MiB），可随时删除；删除后会在下次播放时按需重建，不影响原文件和画板。
 
 ## 取回文件和分享画板
 
@@ -57,7 +63,7 @@ RefBoard 是一款 Windows **参考素材管理软件**。你可以把图片、�
 
 **播放速度**　点击视频或 GIF 播放条右侧的倍速按钮，选择 0.25× 到 2× 中的一档。点开菜单或点击空白处都不会改变速度。默认循环播放，仍可在右键菜单中切换循环。
 
-按住鼠标中键拖动画布，滚轮缩放。扩展格式预览、媒体转码和视频逐帧定位可能需要 FFmpeg 和 FFprobe。可选安装命令为 `winget install --id Gyan.FFmpeg -e --scope user`，程序会在 `%LOCALAPPDATA%\Microsoft\WinGet\Links` 和系统 PATH 中查找工具。
+按住鼠标中键拖动画布，滚轮缩放。扩展格式预览、媒体转码和视频逐帧定位需要 FFmpeg；如果同时安装了可用的 FFprobe，视频逐帧会优先使用它，否则自动用 FFmpeg 读取帧时间，即使 FFprobe 缺失或损坏也不会弹窗。可选安装命令为 `winget install --id Gyan.FFmpeg -e --scope user`，程序会在 `%LOCALAPPDATA%\Microsoft\WinGet\Links` 和系统 PATH 中查找工具。
 
 ## 从源码构建
 
@@ -68,7 +74,9 @@ cargo test --release --locked
 cargo build --release --locked
 ```
 
-生成的 `target\release\RefBoard.exe` 已内嵌 `ui` 目录的界面资源，无需安装 Node.js。
+生成的 `target\release\RefBoard.exe` 已内嵌 `ui` 目录的界面资源，无需安装 Node.js，也不再需要旁边的 `WebView2Loader.dll`：WebView2 加载器已内嵌进 exe（首次运行时释放到 `%LOCALAPPDATA%\RefBoard\Runtime\WebView2Loader-0.39.1.dll`，仓库中的 `vendor/webview2-com-sys` 负责调用）。分发时只需复制这一个 `RefBoard.exe` 即可，目标机器只需安装系统级 WebView2 运行时。MSVC 与 GNU 工具链都适用。
+
+完整性能改动、测试方法与优化前后数据见 [PERFORMANCE.md](PERFORMANCE.md)。
 
 ## 源码结构
 

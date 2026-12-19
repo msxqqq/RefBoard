@@ -2,6 +2,7 @@
 mod media;
 mod overlay;
 mod preview;
+mod proxy;
 mod pur;
 mod scene;
 #[cfg(test)]
@@ -718,7 +719,7 @@ fn run() -> Result<()> {
     let store = Store::default();
     let media = store.clone();
     let mut context = WebContext::new(Some(dir.join("WebView")));
-    let web = WebViewBuilder::new_with_web_context(&mut context)
+    let mut web_builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_background_color((24, 24, 24, 255))
         .with_autoplay(true)
         .with_hotkeys_zoom(false)
@@ -753,9 +754,18 @@ fn run() -> Result<()> {
             };
             let _ = drop_proxy.send_event(msg);
             true
-        })
-        .with_url("board://localhost/")
-        .build(&win)?;
+        });
+    // Allow performance diagnostics and user-level GPU tuning without
+    // rebuilding. WebView2 ignores the usual environment variable when wry
+    // creates its environment options, so forward it explicitly.
+    if let Some(args) = env::var("REFBOARD_BROWSER_ARGS")
+        .ok()
+        .or_else(|| env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok())
+        .filter(|value| !value.trim().is_empty())
+    {
+        web_builder = web_builder.with_additional_browser_args(args);
+    }
+    let web = web_builder.with_url("board://localhost/").build(&win)?;
     let mut app = App {
         startup,
         web,
@@ -842,6 +852,15 @@ fn run() -> Result<()> {
     })
 }
 fn main() {
+    // A broken optional helper (for example an FFprobe missing a DLL) must be
+    // reported as a normal error/toast, not an OS loader dialog that blocks the
+    // caller. Child processes inherit this error mode.
+    unsafe {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetErrorMode,
+        };
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+    }
     if let Err(e) = run() {
         rfd::MessageDialog::new()
             .set_title("RefBoard")
