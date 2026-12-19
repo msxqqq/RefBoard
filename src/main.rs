@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 mod clipboard;
+mod direct;
+mod embed;
 mod media;
 mod overlay;
 mod preview;
@@ -26,7 +28,7 @@ use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
-    platform::windows::{IconExtWindows, WindowBuilderExtWindows},
+    platform::windows::{IconExtWindows, WindowBuilderExtWindows, WindowExtWindows},
     window::{Icon, ResizeDirection::*, Window, WindowBuilder},
 };
 use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
@@ -41,6 +43,10 @@ enum Msg {
     Converted(u64, Media),
     ClipboardCopied { token: String, seq: u32 },
     ClipboardCopyFailed { token: String, error: String },
+    EmbedSize { id: u64, w: u32, h: u32 },
+    EmbedClosed { id: u64, reason: String },
+    EmbedMinimized { id: u64, minimized: bool },
+    EmbedStarted { id: u64, url: String },
     Extracted,
     Exit,
 }
@@ -303,6 +309,60 @@ impl App {
                     }
                 }
             }
+            "embedList" => {
+                self.notify(json!({"event":"embedWindows","windows":embed::windows()}));
+            }
+            "embedStart" => {
+                let id = v["id"].as_u64().unwrap_or(0);
+                let hwnd = v["hwnd"].as_u64().unwrap_or(0);
+                if id != 0
+                    && let Err(error) = embed::start(
+                        id,
+                        hwnd,
+                        v["title"].as_str().unwrap_or(""),
+                        v["app"].as_str().unwrap_or(""),
+                        self.proxy.clone(),
+                    )
+                {
+                    self.notify(json!({"event":"embedClosed","id":id,"reason":error.to_string()}));
+                }
+            }
+            "embedStop" => {
+                if let Some(id) = v["id"].as_u64() {
+                    embed::stop(id);
+                }
+            }
+            "embedActive" => {
+                if let Some(id) = v["id"].as_u64() {
+                    embed::set_active(id, v["active"].as_bool().unwrap_or(true));
+                }
+            }
+            "embedDirectStart" => {
+                let id = v["id"].as_u64().unwrap_or(0);
+                let hwnd = v["hwnd"].as_u64().unwrap_or(0);
+                if let Err(error) =
+                    direct::attach(id, hwnd, self.win.hwnd() as usize, self.proxy.clone())
+                {
+                    self.notify(
+                        json!({"event":"embedDirectFailed","id":id,"reason":error.to_string()}),
+                    );
+                }
+            }
+            "embedDirectStop" => {
+                if let Some(id) = v["id"].as_u64() {
+                    direct::detach(id);
+                }
+            }
+            "embedDirectRect" => {
+                if let Some(id) = v["id"].as_u64() {
+                    let scale = self.win.scale_factor();
+                    let x = (v["x"].as_f64().unwrap_or(0.) * scale).round() as i32;
+                    let y = (v["y"].as_f64().unwrap_or(0.) * scale).round() as i32;
+                    let w = (v["w"].as_f64().unwrap_or(1.) * scale).round() as i32;
+                    let h = (v["h"].as_f64().unwrap_or(1.) * scale).round() as i32;
+                    direct::set_rect(id, x, y, w, h, v["visible"].as_bool().unwrap_or(true));
+                }
+            }
             "openWeb" => open_web(v["url"].as_str().ok_or("无效的网页链接")?)?,
             "extract" => {
                 let id = v["asset"].as_u64().ok_or("找不到文件")?;
@@ -345,13 +405,13 @@ impl App {
                     });
                 }
             }
-            "open" | "images" | "video" => {
-                let dialog = match kind {
-                    "images" => FileDialog::new()
+            "open" | "images" => {
+                let dialog = if kind == "images" {
+                    FileDialog::new()
                         .add_filter("图像", IMAGES)
-                        .add_filter("视频", MOVIES),
-                    "video" => FileDialog::new().add_filter("视频", MOVIES),
-                    _ => picker(),
+                        .add_filter("视频", MOVIES)
+                } else {
+                    picker()
                 };
                 if let Some(paths) = dialog.set_parent(&self.win).pick_files() {
                     self.files(paths, Value::Null)?
@@ -596,6 +656,10 @@ impl App {
                 return self.files(paths, json!([x as f64 / scale, y as f64 / scale]));
             }
             Msg::ClipboardCopied { .. } | Msg::ClipboardCopyFailed { .. } => {}
+            Msg::EmbedSize { .. }
+            | Msg::EmbedClosed { .. }
+            | Msg::EmbedMinimized { .. }
+            | Msg::EmbedStarted { .. } => {}
             _ => {
                 self.busy = false;
                 self.notify(json!({"event":"busy","text":""}))
@@ -603,6 +667,8 @@ impl App {
         }
         match msg {
             Msg::Loaded(path, data) => {
+                embed::stop_all();
+                direct::detach_all();
                 let pur = extension(&path) == "pur";
                 self.current = if pur { None } else { Some(path.clone()) };
                 if !pur {
@@ -660,6 +726,18 @@ impl App {
             Msg::ClipboardCopyFailed { token, error } => {
                 self.notify(json!({"event":"clipboardCopyFailed","token":token,"error":error}))
             }
+            Msg::EmbedSize { id, w, h } => {
+                self.notify(json!({"event":"embedSize","id":id,"w":w,"h":h}))
+            }
+            Msg::EmbedClosed { id, reason } => {
+                self.notify(json!({"event":"embedClosed","id":id,"reason":reason}))
+            }
+            Msg::EmbedMinimized { id, minimized } => {
+                self.notify(json!({"event":"embedMinimized","id":id,"minimized":minimized}))
+            }
+            Msg::EmbedStarted { id, url } => {
+                self.notify(json!({"event":"embedStarted","id":id,"url":url}))
+            }
             Msg::Failed(s) => {
                 if self.current.is_none() && self.store.lock().unwrap().is_empty() {
                     self.home();
@@ -669,6 +747,11 @@ impl App {
             _ => (),
         }
         Ok(())
+    }
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        direct::detach_all();
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1220,11 +1303,15 @@ fn run() -> Result<()> {
                     if app.dirty {
                         app.notify(json!({"event":"request","action":"exit"}))
                     } else {
+                        direct::detach_all();
                         *control = ControlFlow::Exit
                     }
                 }
             }
-            Event::UserEvent(Msg::Exit) => *control = ControlFlow::Exit,
+            Event::UserEvent(Msg::Exit) => {
+                direct::detach_all();
+                *control = ControlFlow::Exit
+            }
             Event::UserEvent(msg) => {
                 if let Err(e) = app.handle(msg) {
                     app.notify(json!({"event":"error","text":e.to_string()}))

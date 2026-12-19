@@ -45,6 +45,12 @@ let clipboardPending = false,
 function internalClipboardOnly() {
   return clipboard.length > 0 && (clipboardPending || !clipboardSystem);
 }
+const embedStreams = new Map();
+let embedAnchor = null;
+const directItems = new Map();
+const directRects = new Map();
+const directClosed = new Map();
+let embedDialogMode = "direct";
 let prefs = {
   mute: true,
   loop: true,
@@ -98,6 +104,7 @@ function button(label, action) {
 }
 function dialog(title, body, buttons) {
   closeMenus();
+  $("modal").classList.remove("embed-dialog");
   $("modal").querySelector("h3").textContent = title;
   $("content").replaceChildren(body);
   $("modal")
@@ -113,6 +120,7 @@ function dialog(title, body, buttons) {
       }),
     );
   modal.showModal();
+  syncDirectRects();
 }
 function convertFormatDialog(msg) {
   const formats = Array.isArray(msg.formats) ? msg.formats : [];
@@ -329,6 +337,7 @@ function view() {
   document.body.style.backgroundSize = step + "px " + step + "px";
   document.body.style.backgroundPosition = x + "px " + y + "px";
   positionPlayer();
+  syncDirectRects();
   schedulePreviews();
   schedulePlaybackSettle();
 }
@@ -433,15 +442,519 @@ function drawStroke(canvas, i) {
   for (const [x, y] of i.points) g.lineTo(x, y);
   g.stroke();
 }
+// ---- Embedded application windows ----
+function stopEmbedStream(id) {
+  const st = embedStreams.get(id);
+  if (!st) return;
+  st.stop = true;
+  st.controller?.abort();
+  if (st.img) st.img.removeAttribute("src");
+  embedStreams.delete(id);
+  send("embedStop", { id });
+}
+function stopAllEmbeds() {
+  for (const [id, st] of embedStreams) {
+    st.stop = true;
+    st.controller?.abort();
+    if (st.img) st.img.removeAttribute("src");
+    send("embedStop", { id });
+  }
+  embedStreams.clear();
+}
+function stopAllDirectEmbeds() {
+  for (const id of directItems.keys()) send("embedDirectStop", { id });
+  directItems.clear();
+  directRects.clear();
+  directClosed.clear();
+}
+function embedDialog(windows) {
+  if (modal.open) return;
+  const list = Array.isArray(windows) ? windows : [];
+  const body = el("div");
+  body.className = "window-picker";
+  const hint = el("p");
+  hint.className = "window-hint";
+  hint.textContent = `共 ${list.length} 个已打开窗口，可滚轮或拖动滚动条查看更多。选择窗口及嵌入方式（包括浏览器窗口）：直接放入窗口最清晰流畅；不兼容时会自动回退实时画面。`;
+  body.append(hint);
+  const modes = el("div");
+  modes.className = "embed-modes";
+  for (const [value, label, note] of [
+    ["direct", "直接放入窗口", "原生窗口，文字最清晰、帧率跟随原窗口，可直接操作；个别程序若显示空白请改用实时画面"],
+    ["capture", "实时画面", "抓取窗口画面，可旋转/裁剪/导出截图；兼容性更好"],
+  ]) {
+    const option = el("label");
+    option.className = "embed-mode";
+    const radio = el("input");
+    radio.type = "radio";
+    radio.name = "embed-mode";
+    radio.value = value;
+    radio.checked = embedDialogMode === value;
+    radio.onchange = () => {
+      embedDialogMode = value;
+    };
+    const text = el("span");
+    text.className = "embed-mode-text";
+    const name = el("b");
+    name.textContent = label;
+    const small = el("small");
+    small.textContent = note;
+    text.append(name, small);
+    option.append(radio, text);
+    modes.append(option);
+  }
+  body.append(modes);
+  if (!list.length) {
+    const empty = el("p");
+    empty.className = "window-empty";
+    empty.textContent = "没有找到可嵌入的窗口。请先打开要嵌入的程序，再点「刷新列表」。";
+    body.append(empty);
+  } else {
+    const search = el("input");
+    search.type = "search";
+    search.className = "window-search";
+    search.placeholder = "筛选窗口标题或应用…";
+    search.setAttribute("aria-label", "筛选窗口");
+    const rows = el("div");
+    rows.className = "window-list";
+    rows.tabIndex = 0;
+    rows.setAttribute("aria-label", "已打开的窗口列表");
+    const empty = el("p");
+    empty.className = "window-empty";
+    empty.hidden = true;
+    empty.textContent = "没有匹配的窗口";
+    for (const w of list) {
+      const b = button("", () => {
+        modal.close();
+        const at = embedAnchor || mouse;
+        embedAnchor = null;
+        addEmbedWindow(w, at, embedDialogMode === "direct");
+      });
+      b.className = "window-option";
+      b.title = w.title + (w.minimized ? "（已最小化）" : "");
+      b.dataset.search = (w.title + " " + (w.app || "")).toLowerCase();
+      const title = el("b");
+      title.textContent = w.title;
+      const meta = el("small");
+      meta.textContent = [w.app || "应用", `${w.width}×${w.height}`, w.minimized ? "已最小化" : ""]
+        .filter(Boolean)
+        .join(" · ");
+      b.append(title, meta);
+      rows.append(b);
+    }
+    search.oninput = () => {
+      const q = search.value.trim().toLowerCase();
+      let shown = 0;
+      for (const b of rows.children) {
+        b.hidden = !!q && !b.dataset.search.includes(q);
+        if (!b.hidden) shown++;
+      }
+      empty.hidden = shown > 0;
+      rows.scrollTop = 0;
+    };
+    body.append(search, rows, empty);
+  }
+  dialog("嵌入应用窗口", body, [["刷新列表", () => send("embedList")], ["关闭"]]);
+  $("modal").classList.add("embed-dialog");
+  body.querySelector(".window-search")?.focus();
+}
+function embedFitScale(fw, fh) {
+  // Board units per source pixel. Keep the card at (or below) one source pixel
+  // per displayed pixel at the current zoom so it is never stretched/blurred;
+  // only shrink it when it would not fit comfortably on screen.
+  const fit = Math.min(
+    Math.min(560, innerWidth * 0.6) / (fw * cam[2]),
+    Math.min(420, innerHeight * 0.6) / (fh * cam[2]),
+  );
+  const density = 1 / Math.max(0.1, cam[2] * (devicePixelRatio || 1));
+  return Math.max(0.02, Math.min(fit, density));
+}
+function addEmbedWindow(w, position, direct = false) {
+  const fw = Number(w.width) || 800,
+    fh = Number(w.height) || 600;
+  const [cx, cy] = toWorld(position || [innerWidth / 2, innerHeight / 2]);
+  const scale = embedFitScale(fw, fh);
+  const width = Math.max(80, fw * scale);
+  const i = {
+    id: ++uid,
+    asset: 0,
+    type: "embed",
+    x: cx,
+    y: cy,
+    w: width,
+    h: Math.max(60, fh * scale),
+    angle: 0,
+    baseW: fw,
+    baseH: fh,
+    embedHwnd: w.hwnd,
+    embedTitle: w.title || "",
+    embedApp: w.app || "",
+    embedW: fw,
+    embedH: fh,
+  };
+  if (direct) i.embedMode = "direct";
+  edit(() => {
+    items.push(i);
+    selection = new Set([i.id]);
+  });
+}
+function setEmbedSize(id, w, h) {
+  // Minimizing/restoring a window briefly reports tiny transient sizes; keep
+  // the last meaningful ratio until the real frame size is back.
+  if (!(w >= 80 && h >= 60)) return;
+  const i = byId(id);
+  if (!i || i.type !== "embed") return;
+  if (i.embedW === w && i.embedH === h) return;
+  // Preserve the card's current scale factor (source pixel -> board units) so
+  // the whole card grows/shrinks with the external window while keeping its
+  // ratio and pixel density. A manual proportional resize updates this factor.
+  const k = i.embedW > 0 ? i.w / i.embedW : 1;
+  i.embedW = w;
+  i.embedH = h;
+  i.baseW = w;
+  i.baseH = h;
+  i.w = Math.max(1, w * k);
+  i.h = Math.max(1, h * k);
+  for (const f of items) {
+    if (!isFrame(f) || !f.memberIds?.includes(id)) continue;
+    const members = f.memberIds.map(byId).filter(Boolean);
+    fitFrame(f, members);
+    const frameNode = nodes.get(f.id);
+    if (frameNode) place(f, frameNode);
+  }
+  updateDirty();
+  const node = nodes.get(id);
+  if (node) place(i, node);
+  else render();
+  positionFrameTitles();
+}
+function closeEmbedStream(id, reason) {
+  const st = embedStreams.get(id);
+  if (!st) return;
+  st.stop = true;
+  st.closed = true;
+  st.minimized = false;
+  st.controller?.abort();
+  st.reason = reason || "窗口已关闭";
+  if (st.node) {
+    st.node.classList.remove("embed-minimized");
+    st.node.classList.add("embed-closed");
+  }
+  if (st.statusEl) {
+    st.statusEl.hidden = false;
+    st.statusEl.textContent = st.reason;
+  }
+}
+function indexBytes(haystack, needle, from = 0) {
+  outer: for (let i = from; i <= haystack.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) if (haystack[i + j] !== needle[j]) continue outer;
+    return i;
+  }
+  return -1;
+}
+function drawEmbedFrame(st, bitmap) {
+  const frame = st.img;
+  if (frame.width !== bitmap.width || frame.height !== bitmap.height) {
+    frame.width = bitmap.width;
+    frame.height = bitmap.height;
+  }
+  frame.getContext("2d", { alpha: false }).drawImage(bitmap, 0, 0);
+  if (st.node?.embedUI) st.node.embedUI.ready = true;
+  st.frames++;
+  if (!st.minimized) st.statusEl.hidden = true;
+}
+async function fallbackEmbedPoll(st) {
+  while (!st.stop && !st.closed) {
+    try {
+      const res = await fetch(`/embed/${st.id}?t=${Math.round(performance.now())}`, {
+        cache: "no-store",
+      });
+      if (res.ok) {
+        const bitmap = await createImageBitmap(await res.blob());
+        if (st.stop || st.closed) {
+          bitmap.close();
+          break;
+        }
+        drawEmbedFrame(st, bitmap);
+        bitmap.close();
+      }
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 70));
+  }
+}
+function startEmbedStream(st, url) {
+  if (!st || st.stop || st.closed) return;
+  if (!url) {
+    st.statusEl.hidden = false;
+    st.statusEl.textContent = "无法启动本地画面流";
+    return;
+  }
+  if (st.streaming && st.streamUrl === url) return;
+  st.controller?.abort();
+  const controller = new AbortController();
+  st.controller = controller;
+  st.streamUrl = url;
+  st.streaming = true;
+  (async () => {
+    let gotFrame = false;
+    try {
+      const res = await fetch(url, { signal: controller.signal, cache: "no-store" });
+      if (!res.ok || !res.body) throw new Error(`stream ${res.status}`);
+      const reader = res.body.getReader();
+      const boundary = new TextEncoder().encode("--frame");
+      const separator = new Uint8Array([13, 10, 13, 10]);
+      let buffer = new Uint8Array(0);
+      while (!st.stop && !st.closed && !controller.signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value?.length) {
+          const merged = new Uint8Array(buffer.length + value.length);
+          merged.set(buffer);
+          merged.set(value, buffer.length);
+          buffer = merged;
+        }
+        while (!st.stop && !st.closed && !controller.signal.aborted) {
+          const at = indexBytes(buffer, boundary);
+          if (at < 0) {
+            if (buffer.length >= boundary.length) buffer = buffer.slice(-(boundary.length - 1));
+            break;
+          }
+          if (at) buffer = buffer.subarray(at);
+          const headerEnd = indexBytes(buffer, separator, boundary.length);
+          if (headerEnd < 0) break;
+          const header = new TextDecoder().decode(buffer.subarray(boundary.length, headerEnd));
+          const match = /content-length:\s*(\d+)/i.exec(header);
+          if (!match) {
+            buffer = buffer.subarray(headerEnd + separator.length);
+            continue;
+          }
+          const start = headerEnd + separator.length;
+          const length = Number(match[1]);
+          if (buffer.length < start + length + 2) break;
+          const jpeg = buffer.slice(start, start + length);
+          buffer = buffer.subarray(start + length + 2);
+          let bitmap;
+          try {
+            bitmap = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }));
+          } catch {
+            continue;
+          }
+          if (st.stop || st.closed || controller.signal.aborted) {
+            bitmap.close();
+            return;
+          }
+          drawEmbedFrame(st, bitmap);
+          bitmap.close();
+          gotFrame = true;
+        }
+      }
+    } catch {}
+    if (st.controller === controller) st.streaming = false;
+    if (!st.stop && !st.closed && !controller.signal.aborted && !gotFrame) fallbackEmbedPoll(st);
+  })();
+}
+function syncEmbedVisibility() {
+  const hidden = document.hidden;
+  for (const [id, st] of embedStreams) {
+    if (st.stop || st.closed) continue;
+    const i = byId(id),
+      node = nodes.get(id);
+    if (!i || !node) continue;
+    const onScreen = !hidden && itemOnScreen(i, 80);
+    if (onScreen !== st.active) {
+      st.active = onScreen;
+      send("embedActive", { id, active: onScreen });
+    }
+  }
+}
+function syncEmbeds() {
+  const embeds = new Map(
+    items
+      .filter((i) => i.type === "embed" && i.embedMode !== "direct")
+      .map((i) => [i.id, i]),
+  );
+  for (const [id, st] of [...embedStreams]) {
+    if (embeds.has(id)) continue;
+    st.stop = true;
+    st.controller?.abort();
+    embedStreams.delete(id);
+    send("embedStop", { id });
+  }
+  for (const [id, i] of embeds) {
+    const node = nodes.get(id);
+    if (!node?.embedUI) continue;
+    const existing = embedStreams.get(id);
+    if (existing) {
+      if (existing.node !== node) {
+        existing.controller?.abort();
+        existing.streaming = false;
+        existing.node = node;
+        existing.img = node.embedUI.img;
+        existing.statusEl = node.embedUI.status;
+        existing.bar = node.embedUI.bar;
+        existing.frames = 0;
+        node.embedUI.ready = false;
+        if (existing.closed) {
+          node.classList.add("embed-closed");
+          existing.statusEl.hidden = false;
+          existing.statusEl.textContent = existing.reason || "窗口已关闭";
+        } else if (existing.streamUrl) {
+          startEmbedStream(existing, existing.streamUrl);
+        }
+      }
+      continue;
+    }
+    const st = {
+      id,
+      node,
+      img: node.embedUI.img,
+      statusEl: node.embedUI.status,
+      bar: node.embedUI.bar,
+      stop: false,
+      closed: false,
+      active: true,
+      frames: 0,
+      minimized: false,
+      streamUrl: "",
+      streaming: false,
+      controller: null,
+    };
+    embedStreams.set(id, st);
+    st.statusEl.hidden = false;
+    st.statusEl.textContent = "正在连接窗口…";
+    send("embedStart", {
+      id,
+      hwnd: i.embedHwnd,
+      title: i.embedTitle || "",
+      app: i.embedApp || "",
+    });
+  }
+}
+function syncDirectEmbeds() {
+  const direct = new Map(
+    items.filter((i) => i.type === "embed" && i.embedMode === "direct").map((i) => [i.id, i]),
+  );
+  for (const id of [...directItems.keys()]) {
+    if (direct.has(id)) continue;
+    directItems.delete(id);
+    directRects.delete(id);
+    send("embedDirectStop", { id });
+  }
+  for (const id of [...directClosed.keys()]) {
+    if (!direct.has(id) && !items.some((i) => i.id === id)) directClosed.delete(id);
+  }
+  for (const [id, i] of direct) {
+    const node = nodes.get(id);
+    if (!node?.embedUI) continue;
+    if (directClosed.has(id)) {
+      node.embedUI.status.hidden = false;
+      node.embedUI.status.textContent = directClosed.get(id) || "窗口已关闭";
+      continue;
+    }
+    if (directItems.has(id)) continue;
+    directItems.set(id, true);
+    send("embedDirectStart", {
+      id,
+      hwnd: i.embedHwnd,
+      title: i.embedTitle || "",
+      app: i.embedApp || "",
+    });
+  }
+}
+function syncDirectRects() {
+  if (!directItems.size) return;
+  const hide =
+    modal.open || document.hidden || !!$("menus").children.length || !$("busy").hidden || draw;
+  for (const id of directItems.keys()) {
+    const i = byId(id),
+      node = nodes.get(id);
+    if (!i || i.type !== "embed" || i.embedMode !== "direct" || !node) continue;
+    const z = cam[2];
+    const [cx, cy] = screen([i.x, i.y]);
+    const sw = i.w * z,
+      sh = i.h * z;
+    // Leave a small visible border for the selection outline and resize
+    // handles; it is sized in screen pixels (handles use 1/zoom scaling).
+    const inset = Math.max(5, 4 / Math.max(0.05, z) + 1.5);
+    const left = Math.round(cx - sw / 2 + inset),
+      top = Math.round(cy - sh / 2 + inset);
+    const w = Math.max(1, Math.round(sw - inset * 2)),
+      h = Math.max(1, Math.round(sh - inset * 2));
+    const visible =
+      !hide &&
+      i.angle === 0 &&
+      left < innerWidth &&
+      top < innerHeight &&
+      left + w > 0 &&
+      top + h > 0;
+    const key = `${visible ? 1 : 0}:${left},${top},${w},${h}`;
+    if (directRects.get(id) === key) continue;
+    directRects.set(id, key);
+    send("embedDirectRect", { id, x: left, y: top, w, h, visible });
+  }
+}
+setInterval(syncEmbedVisibility, 250);
+setInterval(syncDirectRects, 80);
 function makeNode(i) {
   const node = el("div");
   node.className = "item";
   node.dataset.id = i.id;
   node.dataset.asset = i.asset;
+  node.dataset.embedMode = i.type === "embed" ? i.embedMode || "capture" : "";
   let content;
   if (isCard(i)) {
     content = el("canvas");
     content.className = "file-card";
+  } else if (i.type === "embed" && i.embedMode === "direct") {
+    content = el("div");
+    content.className = "embed-card direct-embed";
+    const status = el("div");
+    status.className = "embed-status";
+    status.textContent = directClosed.get(i.id) || "正在放入窗口…";
+    content.append(status);
+    const head = el("div");
+    head.className = "embed-head";
+    head.title =
+      (i.embedApp ? i.embedApp + " · " : "") +
+      (i.embedTitle || "嵌入窗口") +
+      " · 直接嵌入（拖动标题移动，拖角等比缩放）";
+    const dot = el("span");
+    dot.className = "embed-dot";
+    const app = el("span");
+    app.className = "embed-name";
+    app.textContent = i.embedApp || "应用";
+    const title = el("span");
+    title.className = "embed-title";
+    title.textContent = i.embedTitle || "嵌入窗口";
+    const tag = el("span");
+    tag.className = "embed-direct-tag";
+    tag.textContent = "直接嵌入";
+    head.append(dot, app, title, tag);
+    node.append(head);
+    node.embedHead = head;
+    node.embedUI = { img: null, status, bar: null, ready: false };
+  } else if (i.type === "embed") {
+    content = el("div");
+    content.className = "embed-card";
+    const image = el("canvas");
+    image.className = "embed-frame";
+    image.width = 300;
+    image.height = 150;
+    const bar = el("div");
+    bar.className = "embed-bar";
+    const dot = el("span");
+    dot.className = "embed-dot";
+    const app = el("span");
+    app.className = "embed-name";
+    app.textContent = i.embedApp || "应用";
+    const title = el("span");
+    title.className = "embed-title";
+    title.textContent = i.embedTitle || "嵌入窗口";
+    bar.append(dot, app, title);
+    const status = el("div");
+    status.className = "embed-status";
+    status.textContent = "正在连接窗口…";
+    content.append(image, bar, status);
+    node.embedUI = { img: image, status, bar, ready: false };
   } else if (i.type === "note") {
     content = el("div");
     if (isFrame(i)) {
@@ -584,7 +1097,15 @@ function place(i, node) {
     transform: isFrame(i) && !i.angle ? "none" : "rotate(" + i.angle + "rad)",
   });
   const c = node.firstElementChild;
-  c.style.transform = "scale(" + (i.flipX ? -1 : 1) + "," + (i.flipY ? -1 : 1) + ")";
+  if (i.type === "embed") {
+    c.style.transform = "none";
+    const image = node.embedUI?.img;
+    if (image)
+      image.style.transform = "scale(" + (i.flipX ? -1 : 1) + "," + (i.flipY ? -1 : 1) + ")";
+    node.title = (i.embedApp ? i.embedApp + " · " : "") + (i.embedTitle || "嵌入窗口");
+  } else {
+    c.style.transform = "scale(" + (i.flipX ? -1 : 1) + "," + (i.flipY ? -1 : 1) + ")";
+  }
   c.style.filter = i.gray ? "grayscale(1)" : "";
   c.style.opacity = i.opacity ?? 1;
   c.style.imageRendering = i.pixel ? "pixelated" : "auto";
@@ -624,7 +1145,8 @@ function render() {
     if (
       !i ||
       Number(node.dataset.asset) !== i.asset ||
-      isCard(i) !== node.firstElementChild.classList.contains("file-card")
+      isCard(i) !== node.firstElementChild.classList.contains("file-card") ||
+      node.dataset.embedMode !== (i.type === "embed" ? i.embedMode || "capture" : "")
     ) {
       if (node.playback instanceof GifPlayer) node.playback.dispose();
       else node.playback?.pause();
@@ -671,6 +1193,8 @@ function render() {
     }
   }
   syncPlayer();
+  syncEmbeds();
+  syncDirectEmbeds();
   view();
   if (previewNodes.size) refreshPreviews();
 }
@@ -1176,6 +1700,7 @@ document.onpointermove = (e) => {
         }
         break;
       case "rotate": {
+        if (i.embedMode === "direct") break;
         let a = Math.atan2(y - cy, x - cx) - Math.atan2(g.y - cy, g.x - cx);
         if (e.shiftKey) a = (Math.round((a * 12) / Math.PI) * Math.PI) / 12;
         i.angle = old.angle + a;
@@ -1202,11 +1727,12 @@ document.onpointermove = (e) => {
         i.opacity = clamp((old.opacity ?? 1) + dx / 250, 0.05, 1);
         break;
       case "flip":
+        if (i.embedMode === "direct") break;
         i.flipX = !!old.flipX !== Math.abs(dx) > Math.abs(dy);
         i.flipY = !!old.flipY !== Math.abs(dy) >= Math.abs(dx);
         break;
       case "crop": {
-        if (isFrame(i)) break;
+        if (isFrame(i) || i.embedMode === "direct") break;
         const [x0, y0] = localPoint(old, g.x, g.y),
           [x1, y1] = localPoint(old, x, y);
         if (Math.abs(x0 - x1) > 0.01 && Math.abs(y0 - y1) > 0.01)
@@ -1222,6 +1748,7 @@ document.onpointermove = (e) => {
   }
   if (g.frames.size) positionFrameTitles();
   positionPlayer();
+  syncDirectRects();
 };
 function endGesture(cancel = false) {
   const g = gesture;
@@ -1240,7 +1767,8 @@ function endGesture(cancel = false) {
   if (g.mode === "right") {
     send("endMove");
     if (!g.moved && !cancel) {
-      if ((g.i?.asset || isCard(g.i)) && !selection.has(g.i.id)) setSelection([g.i]);
+      if ((g.i?.asset || isCard(g.i) || g.i?.type === "embed") && !selection.has(g.i.id))
+        setSelection([g.i]);
       // A grouped or multi-selected item still has its own original file.
       menu(g.start, g.i?.asset);
     }
@@ -1585,6 +2113,26 @@ function* drawLayers(list, limit, preview, full, overrides) {
       g.fillStyle = i.color || "#dedede";
       g.font = fs + "px Microsoft YaHei";
       i.text.split("\n").forEach((s, n) => g.fillText(s, fs * 0.25, fs * (1 + n * 1.3), i.w));
+    } else if (i.type === "embed") {
+      g.fillStyle = "#111";
+      g.fillRect(0, 0, i.w, i.h);
+      const image = node?.embedUI?.img;
+      let drawn = false;
+      if (image && node?.embedUI?.ready && image.width > 1) {
+        try {
+          g.drawImage(image, 0, 0, i.w, i.h);
+          drawn = true;
+        } catch {}
+      }
+      if (!drawn) {
+        g.fillStyle = "#888";
+        g.font = `${Math.max(12, Math.min(24, i.w / 24))}px "Microsoft YaHei UI"`;
+        g.fillText(
+          (i.embedMode === "direct" ? "[直接嵌入窗口] " : "") + (i.embedTitle || "嵌入窗口"),
+          12,
+          i.h / 2,
+        );
+      }
     } else {
       try {
         g.drawImage(c, ...dest);
@@ -1624,6 +2172,9 @@ function save(as = false) {
   send("save", { as, scene: { items: data, camera: cam, preview: flatten(items, 224, true) } });
 }
 function reset() {
+  stopAllEmbeds();
+  stopAllDirectEmbeds();
+  embedAnchor = null;
   items = [];
   selection.clear();
   media.clear();
@@ -1700,6 +2251,57 @@ window.receive = (msg) => {
     case "clipboardCopyFailed":
       finishClipboardCopy(msg.token, false, 0, msg.error);
       break;
+    case "embedWindows":
+      embedDialog(msg.windows);
+      break;
+    case "embedStarted": {
+      const st = embedStreams.get(msg.id);
+      if (st && !st.closed) startEmbedStream(st, msg.url);
+      break;
+    }
+    case "embedSize":
+      setEmbedSize(msg.id, msg.w, msg.h);
+      break;
+    case "embedDirectFailed": {
+      directItems.delete(msg.id);
+      directRects.delete(msg.id);
+      directClosed.delete(msg.id);
+      const i = byId(msg.id);
+      if (i && i.embedMode === "direct") {
+        i.embedMode = "capture";
+        updateDirty();
+        toast("该窗口不能直接放入，已切换为实时画面" + (msg.reason ? "：" + msg.reason : ""));
+        render();
+      }
+      break;
+    }
+    case "embedClosed":
+      if (directItems.has(msg.id)) {
+        directItems.delete(msg.id);
+        directRects.delete(msg.id);
+        const reason = msg.reason || "窗口已关闭";
+        directClosed.set(msg.id, reason);
+        const node = nodes.get(msg.id);
+        if (node?.embedUI?.status) {
+          node.embedUI.status.hidden = false;
+          node.embedUI.status.textContent = reason;
+        }
+      } else closeEmbedStream(msg.id, msg.reason);
+      break;
+    case "embedMinimized": {
+      const st = embedStreams.get(msg.id);
+      if (st && !st.closed) {
+        st.minimized = !!msg.minimized;
+        st.node?.classList.toggle("embed-minimized", st.minimized);
+        if (st.minimized) {
+          st.statusEl.hidden = false;
+          st.statusEl.textContent = "窗口已最小化";
+        } else if (st.frames) {
+          st.statusEl.hidden = true;
+        }
+      }
+      break;
+    }
     case "request":
       request(msg.action);
       break;
@@ -1856,11 +2458,14 @@ const commands = {
   duplicate: ["创建副本", "Ctrl+D"],
   note: ["注释", "Ctrl+N"],
   files: ["添加文件…", "Ctrl+O"],
+  embed: ["嵌入应用窗口…"],
   link: ["网页链接…", "Ctrl+Shift+K"],
   text: ["文字说明…", "Ctrl+Shift+N"],
   extract: ["另存附件…"],
   editCard: ["编辑内容…"],
   openWeb: ["打开网页"],
+  embedCapture: ["改用实时画面"],
+  embedDirect: ["改为直接放入窗口"],
   draw: ["绘制", "Ctrl+Shift+D"],
   delete: ["删除", "Delete"],
   onTop: ["总在最前", "Ctrl+Shift+A"],
@@ -1914,7 +2519,6 @@ const commands = {
   exportSelected: ["导出所选项…", "Ctrl+Shift+E"],
   open: ["打开…", "Ctrl+L"],
   images: ["打开图像…", "Ctrl+I"],
-  video: ["添加视频…", "Ctrl+Shift+V"],
   last: ["打开最近场景", "Ctrl+Shift+L"],
   new: ["新场景", "Ctrl+K"],
   exit: ["关闭", "Ctrl+Q"],
@@ -1992,6 +2596,7 @@ function disabled(k, extractAsset = single()?.asset) {
   if (k === "extract") return !extractAsset;
   if (k === "editCard") return !["text", "link"].includes(single()?.type);
   if (k === "openWeb") return single()?.type !== "link";
+  if (k === "embedCapture" || k === "embedDirect") return single()?.type !== "embed";
   return false;
 }
 function action(k, position = mouse, extractAsset = single()?.asset) {
@@ -2020,9 +2625,32 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
     case "openWeb":
       send(k, { url: one.url });
       break;
+    case "embedCapture":
+    case "embedDirect": {
+      if (!one || one.type !== "embed") break;
+      const next = k === "embedDirect" ? "direct" : "capture";
+      if (next === "direct") {
+        if (one.embedMode === "direct") break;
+        stopEmbedStream(one.id);
+        directClosed.delete(one.id);
+      } else {
+        if (one.embedMode !== "direct") break;
+        directItems.delete(one.id);
+        directRects.delete(one.id);
+        directClosed.delete(one.id);
+        send("embedDirectStop", { id: one.id });
+      }
+      one.embedMode = next;
+      updateDirty();
+      render();
+      break;
+    }
+    case "embed":
+      embedAnchor = position;
+      send("embedList");
+      break;
     case "open":
     case "images":
-    case "video":
     case "newWindow":
     case "pass":
     case "minimize":
@@ -2072,7 +2700,7 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
     case "help":
       dialog(
         "帮助",
-        "Ctrl + O 添加任意文件，保存场景时一并打包。\n右键图片、视频、GIF 或文件卡片，选择「另存附件」保存原文件。\n双击附件卡片也可另存。单独拖入场景文件会打开场景。\nCtrl + V 粘贴网址或文字，双击卡片可编辑。\nCtrl + Shift + K 添加网页链接，右键链接可打开网页。\nCtrl + Shift + N 添加文字说明。\n\n" +
+        "Ctrl + O 添加任意文件，保存场景时一并打包。\n右键图片、视频、GIF 或文件卡片，选择「另存附件」保存原文件。\n双击附件卡片也可另存。单独拖入场景文件会打开场景。\nCtrl + V 粘贴网址或文字，双击卡片可编辑。\nCtrl + Shift + K 添加网页链接，右键链接可打开网页。\nCtrl + Shift + N 添加文字说明。\n通过「添加 → 嵌入应用窗口…」把已打开的其它程序（包括浏览器）实时嵌入为卡片；窗口比例改变时卡片比例同步更新。\n\n" +
           "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击图像或按空格聚焦，Ctrl + 空格查看全图。\nCtrl + N 添加底层注释框，自动框住所选内容。\n拖动标题可整组移动，双击标题或选中后按 Enter 改名。\nCtrl + 中键拖入注释框可加入分组，拖到框外可移出。按 Esc 取消。\n排列时先排组内素材，再按组排列，注释框自动调整大小。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\n点击播放条右端的倍速，选择视频或 GIF 的播放速度。\nK 播放或暂停，逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\n右键图像或视频选择「用 FFmpeg 转换格式…」，选择目标格式并确认后开始转换。\nCtrl + Shift + P 搜索命令。",
         [["关闭"]],
       );
@@ -2280,6 +2908,7 @@ $("tools").lastElementChild.onclick = () => action("draw");
 function closeMenus() {
   closeRates();
   $("menus").replaceChildren();
+  syncDirectRects();
 }
 function menu(pos, extractAsset = single()?.asset) {
   const root = [
@@ -2292,7 +2921,7 @@ function menu(pos, extractAsset = single()?.asset) {
     null,
     "copy",
     "paste",
-    ["添加", ["files", "link", "text"]],
+    ["添加", ["files", "embed", "link", "text"]],
     "note",
     "draw",
     null,
@@ -2341,11 +2970,13 @@ function menu(pos, extractAsset = single()?.asset) {
     ],
     null,
     ["保存", ["save", "as", null, "export", "exportSelected", "extract"]],
-    ["打开", ["open", "last", null, "images", "video"]],
+    ["打开", ["open", "last", null, "images"]],
     "new",
     null,
     "exit",
   ];
+  if (single()?.type === "embed")
+    root.splice(9, 0, single().embedMode === "direct" ? "embedCapture" : "embedDirect");
   if (extractAsset) {
     root.splice(9, 0, "extract");
     const file = media.get(extractAsset);
@@ -2408,6 +3039,7 @@ function menu(pos, extractAsset = single()?.asset) {
     m.style.top = clamp(y, 2, innerHeight - m.offsetHeight - 2) + "px";
   }
   show(root, pos, 0);
+  syncDirectRects();
 }
 const keymap = new Map(
   Object.entries(commands)

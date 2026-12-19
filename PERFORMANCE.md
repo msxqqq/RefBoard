@@ -1,6 +1,6 @@
-# RefBoard 性能优化与修复报告（v0.1.15）
+# RefBoard 性能优化与修复报告（v0.1.16）
 
-本次优化针对“同一画板内同时播放大量高清 GIF 与视频”时的卡顿、CPU/GPU 高占用和内存暴涨问题（基线 v0.1.11，随 v0.1.15 发布）。结论先说：在 6 核 i5-8400 + GTX 1060 3GB 上，30 个 1920×1080 / 24fps GIF 同时播放从 **2.7 fps 提升到 60 fps**，工作集从 **约 15.6 GB 降到约 0.47 GB**，GPU 从 **90% 降到约 26%**，CPU 从 **32.7% 降到约 12.7%**；30 GIF + 24 个 1080p H.264 视频混播从 **1.7 fps、视频丢帧 40%** 恢复到 **30 fps 视频正常播放、界面交互 59.4 fps、视频丢帧 1.5%**。完整原始报告与复现脚本保存在 `D:\UGit\RefBoard-bench`。
+本次优化针对“同一画板内同时播放大量高清 GIF 与视频”时的卡顿、CPU/GPU 高占用和内存暴涨问题（基线 v0.1.11，随 v0.1.16 发布）。结论先说：在 6 核 i5-8400 + GTX 1060 3GB 上，30 个 1920×1080 / 24fps GIF 同时播放从 **2.7 fps 提升到 60 fps**，工作集从 **约 15.6 GB 降到约 0.47 GB**，GPU 从 **90% 降到约 26%**，CPU 从 **32.7% 降到约 12.7%**；30 GIF + 24 个 1080p H.264 视频混播从 **1.7 fps、视频丢帧 40%** 恢复到 **30 fps 视频正常播放、界面交互 59.4 fps、视频丢帧 1.5%**。完整原始报告与复现脚本保存在 `D:\UGit\RefBoard-bench`。
 
 ## 0. 本次反馈修复（2026-12-19 上午）
 
@@ -16,6 +16,18 @@
    - **同一个 RefBoard 窗口**仍用内部剪贴板精确复制 items（保留位置、编组、裁剪等）。Rust 在写入后记录 `GetClipboardSequenceNumber`；粘贴时比较序列：一致 → 内部复制；不一致 → 读取 CF_HDROP 文件导入（另一个 RefBoard 窗口或外部文件列表）；没有文件 → 外部图片/文字走系统剪贴板读取。复制后写入未完成/失败时，`Ctrl+V` 和菜单粘贴直接复制内部素材；连续复制由 JS 队列串行化，只让最新一次生效。
    - **另一个 RefBoard 窗口**粘贴 CF_HDROP 文件后成为真实的 GIF/视频/图片素材（实测 GIF 原生动画）；这些文件不会被后续复制或源窗口退出删除（保留 7 天）。纯文字卡片复制写入 `CF_UNICODETEXT`（外部得到文字），同窗口粘贴仍精确复制原卡片。
    - 验证：GIF 10/10（含写入中 Ctrl+V/菜单粘贴、写完粘贴、连续两次复制、外部文字/图片、剪切）；视频 4/4、图片 4/4；系统剪贴板检查 GIF/视频/图片各 4/4（CF_HDROP 真实文件、文件大小匹配、`ContainsImage=false`）；跨 RefBoard 窗口 4/4（实际按 Ctrl+V 得到 2 个动画 GIF、源窗口再次复制并退出后仍可读取）；纯文字卡片 2/2（系统剪贴板为文字、同窗口仍精确复制卡片）。
+7. **移除「添加视频」入口，新增「嵌入应用窗口…」实时卡片**：按反馈删除没有必要、与添加文件重复的「添加视频…」菜单项与 `Ctrl+Shift+V` 快捷键（`打开` 子菜单保留打开…/打开最近场景/打开图像…）。在「添加」子菜单的「添加文件…」正下方新增「嵌入应用窗口…」：
+   - **选择窗口（可滚动、完整名称）**：枚举当前可见的顶层应用窗口（进程/应用名、窗口标题、窗口尺寸、最小化状态；排除 RefBoard 自身与系统桌面/任务栏壳窗口），支持按标题或应用筛选、刷新列表；浏览器窗口（实测 Microsoft Edge）可作为普通运行窗口嵌入。选择器使用独立的可滚动列表（实测 13 个窗口时 `scrollHeight 752 / clientHeight 368`，滚轮/滚动条可滚到末项）、固定宽度 620px、底部保留操作栏；窗口名称完整换行显示（不再单行省略），带可见滚动条与窗口数量提示；行内显示应用名、尺寸与最小化标记。
+   - **实时画面（质量/帧率优化）**：新增 `src/embed.rs`，用 Windows Graphics Capture (WGC) + D3D11 抓取所选窗口（含标题栏，遮挡时也能取到画面）；**取消 1280 缩放上限，最大边提高到 2560，常见窗口按原生分辨率编码、不重采样**（仅超过 2560 时用高质量立方缩放）；WIC JPEG 质量 **92**（通过 `BitmapEncoderQuality` 设置，默认约 75）；编码上限从 16 fps 提高到约 **30 fps**（33 ms）且尺寸变化帧优先编码，避免静态窗口在 resize 后卡在旧尺寸。后端通过本机回环 HTTP 连接（127.0.0.1 随机端口 + 每次运行随机 token）推送 multipart JPEG 实时流，前端用单个 `fetch` 流解析，`createImageBitmap` 解码后直接画到卡片 `<canvas>`；**去掉每帧 HTTP 轮询、对象 URL 与 `<img>` 换源**，只保留一个长连接；回环流不可用时回退到 `/embed/<id>` 轮询。待处理帧队列容量 2、约 30 fps 节流；离屏/窗口隐藏时暂停编码；最小化显示「窗口已最小化」并在恢复后继续；关闭窗口显示「窗口已关闭」并停止抓取，卡片保留可删除；删除卡片/切换场景/退出时 abort 流、停止抓取并清理临时 JPEG。
+   - **比例/大小同步与清晰度**：卡片添加时按源窗口像素密度计算：初始大小不超过屏幕可用区域，且在当前相机缩放下不会把源像素放大（`scale ≤ 1 / (zoom·DPR)`，实测初始 802×532 源显示为 550 屏幕像素）。卡片缩放沿用等比手柄；外部窗口大小/比例变化时（WGC `ContentSize` 变化、`Recreate` 帧池）按当前“源像素→画板单位”系数**同时更新卡片宽度和高度**（实测 802×532→406×613：卡片 764×507→387×584，比例 1.5075→0.6623；Edge 886×593→466×653：卡片 766×512→403×564，比例 1.494→0.714）。卡片在当前缩放下始终不超过源像素（不拉伸模糊）；手动放大超过源分辨率时仍受源窗口分辨率限制。窗口尺寸变化不写入撤销栈，但标记场景已修改。
+   - **保存/导出**：嵌入卡片保存窗口信息（hwnd、标题、应用、尺寸、位置），重开场景自动尝试重新连接仍在运行的同一窗口；导出 PNG 与场景缩略图直接绘制卡片画布最近一帧。
+   - **验证**：菜单布局 `app-menu-test.mjs` **5/5**；选择器滚动/完整名称 `app-embed-picker-scroll-test.mjs` **4/4**（13 个窗口中 10 个测试窗口完整显示；滚到底部可见末项并成功嵌入）；真实窗口嵌入 `app-embed-test.mjs` **17/17**（窗口列表、筛选、刷新、选择、原生分辨率帧、比例与大小同步、无放大拉伸、最小化/恢复、关闭/删除、端点清理、PNG 导出）；Edge 浏览器窗口 `app-embed-browser-test.mjs` **5/5**；保存/重开重连 `app-embed-persist-restore.mjs` **4/4**（含重连后继续跟随缩放）；性能 `app-embed-perf-test.mjs`：1 张 900×600 动画 Edge 窗口（886×593 原生）**25.3 帧/秒**，RefBoard 单核 CPU **17.2%**（6 核整机约 2.9%），工作集 **56.6 MB**；1600×900 窗口（1586×893 原生）**19.3 帧/秒**，单核 CPU **32.3%**，工作集 **60.3 MB**。对比上一版 10.5 fps / 27.2% / 54.7 MB：帧率约 2.4×、CPU 更低，且取消缩放上限并提高 JPEG 质量与卡片像素密度。
+8. **直接放入外部窗口，不捕获（实验性，随 0.1.16 候选）**：按反馈「能不能不捕获，直接把外部程序窗口放进来」实现第二种嵌入方式，并设为选择器默认；实时画面保留为兼容方式，可在选择器或卡片右键菜单切换。
+   - **原生嵌入**：新增 `src/direct.rs`。用 `SetParent` 把目标顶层窗口临时变成 RefBoard 主窗口的原生子窗口；先写入 `WS_CHILD|WS_VISIBLE|WS_CLIPSIBLINGS|WS_CLIPCHILDREN` 再 `SetParent`（Tao/wry 主窗口需要此顺序，否则 `GetParent` 为空），并在调用线程临时切到 `DPI_AWARENESS_CONTEXT_UNAWARE` 以兼容 DPI 不感知的旧程序；同时给主窗口补 `WS_CLIPCHILDREN`。保存原 parent、style、exstyle、`WINDOWPLACEMENT`；删除卡片 / 切换场景 / 正常退出时 `SetParent` 回原父级并恢复样式、位置、显示状态；后台 watcher 每 280 ms 检测窗口关闭或脱离；不写入任何画面像素，不做 JPEG/WGC 计算。
+   - **叠加与同步**：目标窗口放在 WebView2 之上、RefBoard 客户区内（自动被主窗口裁剪），按卡片屏幕矩形（留出选中边框/四角手柄的屏幕像素内边距）实时 `SetWindowPos`；卡片拖动/缩放/相机平移缩放时同步移动缩放原生窗口（实测期望 `[372,192,434,285]` 与实际逐像素一致）。卡片上方有 26px 屏幕高度的「直接嵌入」标题条（拖动移动卡片，四角手柄等比缩放）；打开菜单/对话框、卡片离屏或窗口隐藏时临时隐藏原生子窗口，关闭后恢复。
+   - **回退与切换**：直接嵌入失败（最小化、拒绝 SetParent、权限级别不同等）会发 `embedDirectFailed`，前端自动改成实时画面并 toast；右键卡片有「改用实时画面」/「改为直接放入窗口」；最小化的应用现在仍出现在选择器（使用恢复位置尺寸），选择后自动走实时画面。直接嵌入卡片保存 `embedMode:"direct"` 与窗口信息，重开场景自动重连；直接嵌入不支持旋转/裁剪/导出截图（导出占位），这些能力保留在实时画面方式。
+   - **验证**：`app-embed-direct-test.mjs`（真实 Microsoft Edge 窗口）**10/10**：默认直接模式；`GetParent=RefBoard`、style `0x56000000`；WGC 截取 RefBoard 窗口验证真实 Edge 内容渲染（平均亮度 91，占位背景约 <45）；卡片移动/缩放后原生窗口矩形逐像素同步；在嵌入窗口内点击使 Edge 页面计数 0→1（真实输入）；打开帮助对话框时窗口隐藏、关闭后恢复；删除卡片后 Edge 恢复原矩形 `800,100,1700,700`、原 style `0x16CF0000`、父级 0；再次嵌入后 `send("exit")` 退出 RefBoard，Edge 仍存活并恢复原位置。`app-embed-fallback-test.mjs` **7/7**：最小化窗口被直接模式拒绝后自动回退实时画面，恢复窗口后继续出帧；两种模式右键互切（直接→实时恢复原窗口并重启流；实时→直接重新 reparent）；目标窗口在删除卡片后仍存活。截图 `reports/app-embed-direct.jpg`。
+   - **兼容性如实记录**：Edge/Chromium 与文件资源管理器在本机 Tao 宿主下能正常显示为原生子窗口；自建的 WinForms 渐变测试窗口在 Tao 宿主下虽然父级/矩形/样式均正确但画面保持空白（同样的 WinForms 窗口在 WinForms 宿主原型中显示正常），因此这是已知限制，界面提示「个别程序若显示空白请改用实时画面」；自动回退只覆盖 SetParent 明确失败的情况，无法自动识别画面空白。直接嵌入本质是修改外部窗口的父级：正常删除/切场景/退出都会恢复，**强制结束 RefBoard 进程可能导致外部窗口被一并销毁**，README 已注明；不确定时请选「实时画面」。
 
 ## 1. 测试环境与压力语料
 
@@ -131,7 +143,7 @@
 - GIF poster 首帧：30 个真实 GIF 首帧共约 3.5 MB（旧每项固定 4 MiB，共约 120 MB）。
 - GIF 代理（gif-01，6.27 MB）：冷生成 1.49–1.98 s，热命中 0.148–0.323 ms，输出 140,817 B（44.5× 小）。
 - `?meta`：gif-01 358 B / 4.7 ms；30 个 GIF 合计 10.7 KB（原图 157.7 MB）；Rust 与 JS 时间线 30/30 一致。
-- Rust 单测：**56 passed / 0 failed / 5 ignored**（`cargo test --release --locked`；含 FFmpeg/FFprobe 的 ignored 项）；日志 `D:\UGit\RefBoard-bench\reports\v015-test.log`。新增覆盖：`framecrc` 时间线解析、`showinfo` 回退解析、「统一尺寸」等比适配、转换编码器选择（libx264 优先 / h264_mf 回退）、按 FFmpeg 能力生成格式列表、CF_HDROP 文件列表编码与剪贴板文件名清理/去重。
+- Rust 单测：**56 passed / 0 failed / 5 ignored**（`cargo test --release --locked`；含 FFmpeg/FFprobe 的 ignored 项）；日志 `D:\UGit\RefBoard-bench\reports\v016-test.log`。新增覆盖：`framecrc` 时间线解析、`showinfo` 回退解析、「统一尺寸」等比适配、转换编码器选择（libx264 优先 / h264_mf 回退）、按 FFmpeg 能力生成格式列表、CF_HDROP 文件列表编码与剪贴板文件名清理/去重。
 - Edge 功能测试：`functional.mjs` **21/21 PASS**（代理起播、放大切回原图、缩小切回代理、暂停/逐帧/seek/倍速/循环、离屏与恢复、导出原分辨率、保存序列化、addAssets 尺寸）；结果 `reports/functional-results.json`。
 - 真实 App 功能测试：`app-functional.mjs` 在最终 exe 上 **10/10 PASS**（30 个 GIF 全部原生+360p 代理、0 decoder；暂停精确帧 1920×1080；逐帧 +1；seek 目标帧；取消选中回原生代理；放大到原图 1920×1080、缩回代理；离屏全部 inactive 且不改变 paused、无 decoder；fit 恢复；代理播放期间导出 PNG）；结果 `reports/app-functional-results.json`、截图 `reports/app-functional-screenshot.jpg`、导出样例 `reports/app-functional-export.png`。
 - 反馈修复回归：`app-fixes-test.mjs` 在无 FFprobe、仅含单个 exe 的干净目录中 **4/4 PASS**（24 视频场景：选中视频时时间线尚未加载→逐帧按需加载 180 帧；前进/后退各一帧；无 FFprobe/缺 DLL 报错；统一尺寸 300×100 目标下 100×300→33.33×100、200×200→100×100）。结果 `reports/app-fixes-results.json`、控制台 `reports/app-fixes-console.txt`。
@@ -139,6 +151,9 @@
 - 剪贴板回归：`app-clipboard-test.mjs`（30 GIF）**10/10**、`app-clipboard-media-test.mjs` 视频 **4/4** / 图片 **4/4**。覆盖：普通多选复制粘贴、写入未完成时 Ctrl+V 与菜单粘贴、写完后再粘贴、连续两次复制只粘贴最新选择、外部文字、外部图片、剪切后立即粘贴。结果 `reports/app-clipboard-results.json`、`app-clipboard-videos-results.json`、`app-clipboard-images-results.json`。
 - 系统剪贴板回归：`app-clipboard-system-test.mjs` 对 GIF、视频、图片各 **4/4**：通过 `System.Windows.Forms.Clipboard` 确认 `ContainsFileDropList=true`、`ContainsImage=false`，文件列表中的真实素材文件名/大小与所选素材一致。结果 `reports/app-clipboard-system-{gifs,videos,images}-results.json`。
 - 跨窗口剪贴板：`app-clipboard-cross-test.mjs` **4/4**：两个 RefBoard 窗口共享同一 WebView2 浏览器；在 A 窗口复制 2 个 GIF，在 B 窗口按 `Ctrl+V` 得到 2 个真实 GIF（字节数一致、原生动画播放）；A 再复制其他素材并退出后，B 中已粘贴的 GIF 仍可读取。纯文字复制：`app-clipboard-text-test.mjs` **2/2**（外部为文字、无位图；同窗口精确复制卡片）。结果 `reports/app-clipboard-cross-results.json`、`reports/app-clipboard-text-console.txt`。
+- 菜单布局回归：`app-menu-test.mjs` **5/5**（添加文件 / 嵌入应用窗口 / 网页链接 / 文字说明；添加视频与 Ctrl+Shift+V 已移除）；截图 `reports/app-menu-add-submenu.jpg`、`reports/app-embed-picker.jpg`。结果 `reports/app-menu-results.json`。
+- 窗口嵌入回归（实时画面/捕获方式；测试选择器切到「实时画面」）：`app-embed-test.mjs` **17/17**；选择器滚动与完整窗口名 `app-embed-picker-scroll-test.mjs` **4/4**（截图 `app-embed-picker-scroll-top.jpg`、`app-embed-picker-scroll-bottom.jpg`）；`app-embed-browser-test.mjs`（Microsoft Edge 本地页面）**5/5**；保存/重开 `app-embed-persist-restore.mjs` **4/4**；性能 `app-embed-perf-test.mjs`：900×600 动画 Edge 窗口 **23.3–25.3 帧/秒**、单核 CPU **17.2–19.8%**、工作集 **55.1–56.6 MB**（多次运行）；1600×900 动画 Edge 窗口 **19.3 帧/秒**、单核 CPU **32.3%**、工作集 **60.3 MB**（`app-embed-perf-large-results.json`）。截图 `reports/app-embed-live.jpg`、`app-embed-resized.jpg`、`app-embed-closed.jpg`、`app-embed-browser.jpg`、`app-embed-browser-resized.jpg`、`app-embed-export.png`。结果 `reports/app-embed-results.json`、`app-embed-browser-results.json`、`app-embed-persist-results.json`、`app-embed-perf-results.json`、`app-embed-perf-large-results.json`、`app-embed-picker-scroll-results.json`。
+- 直接放入窗口（原生 SetParent）回归：`app-embed-direct-test.mjs`（真实 Edge 窗口）**10/10**；`app-embed-fallback-test.mjs` **7/7**。截图 `reports/app-embed-direct.jpg`；结果 `reports/app-embed-direct-results.json`、`app-embed-fallback-results.json`。覆盖：原生子窗口父级/样式、真实内容渲染（WGC 亮度校验）、移动/缩放逐像素同步、点击输入传递、对话框隐藏/恢复、删除后恢复原矩形/样式、退出恢复、最小化自动回退捕获、双向模式切换。
 - GifPlayer Node 模拟单测 49/49；真实 Edge 3 GIF 冒烟通过（无 decoder/objectURL 泄漏、rAF≈60、`?meta` 优先、`?proxy=360` 未产生整段原图请求）。
 - 真实 App after 矩阵 7 场全部 exit 0，原始报告见 `D:\UGit\RefBoard-bench\reports\app-after-matrix.json`；视频 3 次复测与基线复测见上。
 - **打包验证：见 §6；最终 zip 解压后是“仅单个 exe + 文档”的目录，直接启动、视频逐帧、统一尺寸与 30 GIF 热代理播放均已验证。**
@@ -156,9 +171,9 @@
 
 ## 6. 交付与打包
 
-- 可执行文件：`D:\UGit\RefBoard\target\release\RefBoard.exe`（4,452,352 B，SHA-256 `83DA9C6D273358D20708F76540B4AA53A1A7D809278D72DF6FC87F6D44358100`）；**单文件，导入表已无 `WebView2Loader.dll`**。
+- 可执行文件：`D:\UGit\RefBoard\target\release\RefBoard.exe`（4,609,536 B，SHA-256 `CEEB4FEAB740CE4FB0CC277DD29C881745EEC6117889C33D0D7E254F8AF6385D`）；**单文件，导入表已无 `WebView2Loader.dll`**。
 - `WebView2Loader.dll` 不再单独分发：其 160,880 B 官方 x64 数据内嵌在 exe 中，并在首次运行时释放到 `%LOCALAPPDATA%\RefBoard\Runtime\WebView2Loader-0.39.1.dll`（实测该文件 SHA-256 `86545B66CDB0603BC26B626FB9AD610CB6E71F28D468F5EA66DF23B03DDA96D5`）；`build.rs` 不再复制 DLL。
-- 分发包：`D:\UGit\RefBoard\dist\RefBoard-v0.1.15-windows-x64.zip`，**仅含 `RefBoard.exe`、`README.md`、`PERFORMANCE.md`**；压缩包与可执行文件的 SHA-256 记录在同目录 `SHA256SUMS.txt`（并见最终交付消息）。
+- 分发包：`D:\UGit\RefBoard\dist\RefBoard-v0.1.16-windows-x64.zip`，**仅含 `RefBoard.exe`、`README.md`、`PERFORMANCE.md`**；压缩包与可执行文件的 SHA-256 记录在同目录 `SHA256SUMS.txt`（并见最终交付消息）。
 - 打包验证：新 zip 解压至仅含上述 3 个文件（无 DLL）的干净目录后直接启动：WebView2 正常创建、自动释放内嵌 loader、CDP 可连接；24 视频场景 `app-fixes-test` **4/4**、30 GIF 热代理场景 `app-functional` **10/10**。另在启动前仅含 `RefBoard.exe` 一个文件的 `single-exe-test` 目录完成相同 4/4 + 10/10 验证；结束后进程树均干净退出、无残留。
 
 ## 7. 如何复现
@@ -185,7 +200,8 @@ $node = "C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependenci
 ## 8. 主要改动文件
 
 - `ui/playback.js`：混合 GIF 播放、代理/原图自适应、`?meta` 时间线、精确控制状态机。
-- `ui/board.js`：离屏/窗口隐藏调度（带滞回）、视频 lazy ffprobe/rVFC、GIF 导出原图、GIF 尺寸与代理 retarget、播放视图状态、转换格式选择/确认对话框、复制改为真实素材文件剪贴板（内部剪贴板 + 剪贴板序列号判定，无截图）；`ui/style.css`：格式选项卡片样式。
+- `ui/board.js`：离屏/窗口隐藏调度（带滞回）、视频 lazy ffprobe/rVFC、GIF 导出原图、GIF 尺寸与代理 retarget、播放视图状态、转换格式选择/确认对话框、复制改为真实素材文件剪贴板（内部剪贴板 + 剪贴板序列号判定，无截图）、移除「添加视频」、新增嵌入应用窗口卡片（可滚动/完整名称的窗口选择器、筛选/刷新、直接放入/实时画面模式选择、回环流 `fetch` 解析到 `<canvas>`、离屏暂停、窗口大小与比例同步、最小化/关闭状态、保存重开重连、导出用最近帧、原生子窗口矩形同步/标题条拖动/模式切换菜单）；`ui/style.css`：格式选项卡片、嵌入卡片、直接嵌入标题条与模式选择、可滚动窗口选择器；`ui/index.html`：CSP 允许 `127.0.0.1` 回环的 `connect-src`。
+- `src/embed.rs`（新增）：窗口枚举与进程名（含最小化窗口的恢复尺寸）、WGC 捕获/帧池重建/尺寸事件、D3D11 纹理下载、原生分辨率 WIC JPEG 编码（质量 92、最大边 2560）、约 30 fps 节流、回环 HTTP multipart 实时流（随机端口/token、多观看者、CORS）、最小化/关闭检测、临时文件清理、`/embed/<id>` 帧读取；`src/direct.rs`（新增）：`SetParent` 原生嵌入/恢复（原 parent/style/exstyle/placement）、窗口矩形同步、显示隐藏、关闭/脱离 watcher；`src/main.rs`：`embedList/embedStart/embedStop/embedActive/embedDirectStart/embedDirectStop/embedDirectRect` 命令、`EmbedStarted/EmbedSize/EmbedClosed/EmbedMinimized` 事件、退出/加载时恢复直接嵌入窗口；`src/media.rs`：`/embed/<id>` JPEG 响应。
 - `src/clipboard.rs`（新增）：Win32 CF_HDROP 写入真实素材文件、CF_UNICODETEXT 文字复制、剪贴板序列号、临时文件安全命名/去重、7 天清理；`src/main.rs`：`copyMedia` 后台任务、`pasteFiles` 按序列号区分内部素材与 CF_HDROP 文件、`ClipboardCopied/CopyFailed` 事件。
 - `src/proxy.rs`（新增）：GIF 代理生成/缓存/并发控制/trim；`src/media.rs`：`?meta`、`?proxy=360`、共享句柄定位读、poster 增量读、FFprobe 验证与 FFmpeg 帧时间回退、`REFBOARD_FFMPEG` 覆盖；`src/scene.rs`：零拷贝打开、可覆盖保存、统一尺寸等比适配；`src/preview.rs`：trim 代理；`src/tests.rs`：新测试；`src/main.rs`：`mod proxy`、调试/GPU 参数透传、关闭系统错误弹窗、转换格式目录/能力探测/编码器回退、MP4/MOV/MKV/WebM/GIF 与 PNG/JPEG/BMP/WebP 输出；`README.md`、`PERFORMANCE.md`、`.github/workflows/release.yml`。
 - `vendor/webview2-com-sys`（新增）：内嵌 WebView2Loader、运行时解析 5 个入口；`Cargo.toml` 新增 `[patch.crates-io]` 与 `Win32_System_Diagnostics_Debug` feature；`Cargo.lock` 仅把 `webview2-com-sys` 指向本地路径；`build.rs` 不再复制 `WebView2Loader.dll`。

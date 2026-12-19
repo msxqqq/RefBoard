@@ -1,6 +1,6 @@
 [package]
 name = "RefBoard"
-version = "0.1.15"
+version = "0.1.16"
 edition = "2024"
 description = "Windows 参考素材管理软件，在同一张画布上整理图片、视频、GIF、文件、网页链接和文字说明。"
 
@@ -14,7 +14,24 @@ serde_json = "1"
 tao = "0.38"
 tempfile = "3"
 url = "2"
-windows = { version = "0.62", features = ["Win32_Graphics_Imaging", "Win32_System_Com"] }
+windows = { version = "0.62", features = [
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "UI",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_System_WinRT_Direct3D11",
+] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
@@ -26,6 +43,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
 wry = "0.58"

@@ -436,6 +436,20 @@ pub fn serve(request: Request<Vec<u8>>, store: &Store) -> Result<Response<Vec<u8
             .header(CONTENT_TYPE, mime)
             .body(data.as_bytes().to_vec())?);
     }
+    if let Some(rest) = path.strip_prefix("/embed/") {
+        let id = rest.parse::<u64>()?;
+        if let Some((bytes, w, h)) = crate::embed::frame(id) {
+            return Ok(Response::builder()
+                .header(CACHE_CONTROL, "no-store")
+                .header("X-Content-Type-Options", "nosniff")
+                .header(CONTENT_TYPE, "image/jpeg")
+                .header("X-Embed-Width", w.to_string())
+                .header("X-Embed-Height", h.to_string())
+                .header(CONTENT_LENGTH, bytes.len())
+                .body(bytes.as_ref().clone())?);
+        }
+        return Ok(Response::builder().status(404).body(Vec::new())?);
+    }
     let id = path
         .strip_prefix("/media/")
         .ok_or("未知路径")?
