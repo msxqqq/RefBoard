@@ -233,6 +233,8 @@ function sourceAspect(i) {
   if (i.baseW > 0 && i.baseH > 0) return i.baseW / i.baseH;
   const node = nodes.get(i.id),
     content = node?.firstElementChild;
+  if (content?.tagName === "VIDEO" && node?.videoOriginalAspect > 0)
+    return node.videoOriginalAspect;
   if (content?.tagName === "VIDEO" && content.videoWidth > 0 && content.videoHeight > 0)
     return content.videoWidth / content.videoHeight;
   if (content?.tagName === "IMG" && content.naturalWidth > 0 && content.naturalHeight > 0)
@@ -471,8 +473,6 @@ function settlePlayback() {
       if (!zooming) playback.retarget?.(i, cam[2], devicePixelRatio, details.has(id));
       playback.setActive?.(active);
     } else if (playback instanceof HTMLVideoElement) {
-      // Videos have no proxy tier: every visible/active video decodes its
-      // original file at source resolution, including while zoomed in.
       if (!active) {
         if (!playback.paused) {
           node.autoPaused = true;
@@ -481,6 +481,25 @@ function settlePlayback() {
       } else if (node.autoPaused) {
         node.autoPaused = false;
         playback.play().catch(() => {});
+      }
+      if (active) node.videoSeen = true;
+      // Small or off-screen videos use a 480-wide H.264 proxy; large visible
+      // videos (and the selected video, for exact controls/export) use the
+      // original. Source changes wait for a wheel-zoom burst to settle and
+      // preserve the current time, play state, rate, loop, mute and volume.
+      if (!zooming && !playback.error && node.videoProxy && !media.get(i.asset)?.still) {
+        const selected = id === focus;
+        const visible = itemOnScreen(i, 0);
+        const edge = Math.max(i.w, i.h) * cam[2] * devicePixelRatio;
+        const wantProxy = !selected && (!visible || edge <= VIDEO_PROXY_MAX_EDGE);
+        if (wantProxy) {
+          if (node.videoSeen && !node.videoProxy.failed && node.videoOriginalAspect > 0) {
+            if (node.videoProxy.url) switchVideoSource(i, node, playback, true);
+            else requestVideoProxy(i, node);
+          }
+        } else if (node.videoProxyActive) {
+          switchVideoSource(i, node, playback, false);
+        }
       }
     }
   }
@@ -504,6 +523,108 @@ function detailGifIds(focusId) {
     );
   });
   return new Set(visible.slice(0, MAX_DETAIL_GIFS).map((i) => i.id));
+}
+const VIDEO_PROXY_MAX_EDGE = 420;
+function disposeVideoProxy(node) {
+  const st = node?.videoProxy;
+  if (!st) return;
+  if (st.controller) {
+    try {
+      st.controller.abort();
+    } catch {}
+    st.controller = null;
+  }
+  if (st.url) {
+    try {
+      URL.revokeObjectURL(st.url);
+    } catch {}
+    st.url = null;
+  }
+  st.status = "disposed";
+  if (node) {
+    node.videoProxyActive = false;
+    node.videoSwitching = false;
+    node.videoRestoreTime = null;
+  }
+}
+function requestVideoProxy(i, node) {
+  const st = node?.videoProxy;
+  if (!st || st.failed || st.url || st.status === "loading" || st.status === "disposed") return;
+  if (!node.isConnected || nodes.get(i.id) !== node) return;
+  st.status = "loading";
+  const controller = new AbortController();
+  st.controller = controller;
+  fetch(src(i) + "?vproxy=480", { signal: controller.signal })
+    .then((response) => {
+      if (!response.ok) throw new Error("视频代理不可用");
+      return response.blob();
+    })
+    .then((blob) => {
+      if (
+        !node.isConnected ||
+        nodes.get(i.id) !== node ||
+        node.videoProxy !== st ||
+        st.status !== "loading"
+      )
+        return;
+      if (!blob || !blob.size) throw new Error("视频代理为空");
+      st.url = URL.createObjectURL(blob);
+      st.controller = null;
+      st.status = "ready";
+      schedulePlaybackSettle();
+    })
+    .catch(() => {
+      if (node.videoProxy !== st || st.status === "disposed") return;
+      if (st.controller === controller) st.controller = null;
+      if (st.status === "loading") {
+        st.status = "failed";
+        st.failed = true;
+      }
+    });
+}
+function switchVideoSource(i, node, content, wantProxy) {
+  if (!(content instanceof HTMLVideoElement) || !node?.videoProxy) return false;
+  if (!node.isConnected || nodes.get(i.id) !== node || content !== node.playback) return false;
+  if (node.videoSwitching || content.error) return false;
+  const st = node.videoProxy;
+  const target = wantProxy ? st.url : src(i);
+  if (!target) return false;
+  const kind = wantProxy ? "proxy" : "original";
+  if ((node.videoSourceKind || "original") === kind) return false;
+  const wasPlaying = !content.paused && !content.ended;
+  const time = content.currentTime || 0;
+  const rate = content.playbackRate || 1;
+  const loop = content.loop,
+    muted = content.muted,
+    volume = content.volume;
+  node.videoSwitching = true;
+  node.videoSourceKind = kind;
+  node.videoProxyActive = wantProxy;
+  node.videoRestoreTime = time;
+  const apply = () => {
+    content.removeEventListener("loadedmetadata", apply);
+    if (!node.isConnected || nodes.get(i.id) !== node || content !== node.playback) {
+      node.videoSwitching = false;
+      return;
+    }
+    const duration = Number.isFinite(content.duration) ? content.duration : 0;
+    const targetTime = duration > 0 ? Math.max(0, Math.min(time, duration - 0.01)) : time;
+    try {
+      content.currentTime = targetTime;
+    } catch {}
+    content.loop = loop;
+    content.muted = muted;
+    content.volume = volume;
+    content.defaultPlaybackRate = content.playbackRate = rate;
+    node.videoSwitching = false;
+    node.videoRestoreTime = null;
+    if (wasPlaying) content.play().catch(() => {});
+    schedulePlaybackSettle();
+  };
+  content.addEventListener("loadedmetadata", apply);
+  content.src = target;
+  content.load();
+  return true;
 }
 function schedulePlaybackSettle() {
   if (!visibilityFrame) visibilityFrame = requestAnimationFrame(settlePlayback);
@@ -1217,6 +1338,13 @@ function makeNode(i) {
       }
     }
     if (isVideo) {
+      node.videoProxy = { status: "idle", url: null, controller: null, failed: false };
+      node.videoProxyActive = false;
+      node.videoSwitching = false;
+      node.videoSourceKind = "original";
+      node.videoRestoreTime = null;
+      node.videoSeen = false;
+      node.videoOriginalAspect = 0;
       content.playsInline = true;
       content.preload = "metadata";
       content.muted = i.muted ?? prefs.mute;
@@ -1225,9 +1353,15 @@ function makeNode(i) {
       content.defaultPlaybackRate = content.playbackRate = i.rate || 1;
       content.onloadedmetadata = () => {
         if (!content.videoWidth || !content.videoHeight) return fallback();
-        if (i.time > 0) content.currentTime = Math.min(i.time, content.duration);
+        if (!node.videoOriginalAspect)
+          node.videoOriginalAspect = content.videoWidth / content.videoHeight;
+        if (i.time > 0 && !node.videoSwitching && !node.videoProxyActive)
+          content.currentTime = Math.min(i.time, content.duration);
         if (player === content) syncPlayer();
         ready();
+        // The original metadata has now published videoOriginalAspect; let the
+        // proxy scheduler start the 480p fetch for small / off-screen cards.
+        schedulePlaybackSettle();
       };
       content.ontimeupdate = content.onseeked = () => {
         if (player === content) syncPlayer();
@@ -1274,6 +1408,7 @@ function makeNode(i) {
       image.onerror = failed;
       content.replaceWith(image);
       if (isVideo) {
+        disposeVideoProxy(node);
         content.pause();
         node.playback = null;
         node.querySelector(".playmark")?.remove();
@@ -1282,7 +1417,58 @@ function makeNode(i) {
       image.src = src(i) + "?still";
       render();
     }
-    content.addEventListener("error", fallback, { once: true });
+    if (isVideo) {
+      content.addEventListener("error", () => {
+        if (node.videoProxyActive) {
+          // The proxy blob failed to decode: discard it and fall back to the
+          // original source without turning the video card into a still image.
+          const st = node.videoProxy;
+          if (st) {
+            st.failed = true;
+            if (st.controller) {
+              try {
+                st.controller.abort();
+              } catch {}
+              st.controller = null;
+            }
+            if (st.url) {
+              try {
+                URL.revokeObjectURL(st.url);
+              } catch {}
+              st.url = null;
+            }
+            st.status = "failed";
+          }
+          const restoreTime = content.currentTime || 0;
+          const restorePlaying = !content.paused;
+          node.videoProxyActive = false;
+          node.videoSwitching = true;
+          node.videoRestoreTime = restoreTime;
+          node.videoSourceKind = "original";
+          content.src = src(i);
+          content.load();
+          const restore = () => {
+            content.removeEventListener("loadedmetadata", restore);
+            if (!node.isConnected || nodes.get(i.id) !== node || content !== node.playback) {
+              node.videoSwitching = false;
+              return;
+            }
+            try {
+              content.currentTime = restoreTime;
+            } catch {}
+            node.videoSwitching = false;
+            node.videoRestoreTime = null;
+            if (restorePlaying) content.play().catch(() => {});
+            schedulePlaybackSettle();
+          };
+          content.addEventListener("loadedmetadata", restore);
+          return;
+        }
+        fallback();
+      });
+    } else {
+      content.addEventListener("error", fallback, { once: true });
+    }
     if (!isVideo) content.addEventListener("load", ready, { once: true });
     if (!isGif) content.src = src(i) + (asset.still ? "?still" : "");
   }
@@ -1382,6 +1568,7 @@ function render() {
     ) {
       if (node.playback instanceof GifPlayer) node.playback.dispose();
       else node.playback?.pause();
+      disposeVideoProxy(node);
       if (node.preview) forgetPreview(node);
       node.embedHead?.remove();
       node.remove();
@@ -2334,10 +2521,33 @@ async function gifExportFrames(list) {
   }
   return frames;
 }
+// Videos playing small / off-screen run the 480-wide proxy. Exports and
+// clipboard images must stay at source resolution, so fetch the matching
+// original frame for those proxy players (selected / large players already
+// show the original video element and need no override).
+async function videoExportFrames(list, into) {
+  if (typeof createImageBitmap !== "function") return into;
+  for (const i of list) {
+    const node = nodes.get(i.id),
+      p = node?.playback;
+    if (!(p instanceof HTMLVideoElement) || !node.videoProxyActive) continue;
+    try {
+      const now = Number.isFinite(p.currentTime) ? Math.max(0, p.currentTime) : 0;
+      const duration = Number.isFinite(p.duration) ? p.duration : 0;
+      const at = duration > 0 ? Math.min(now, Math.max(0, duration - 0.05)) : now;
+      const response = await fetch(src(i) + "?frame=" + at.toFixed(3));
+      if (!response.ok) continue;
+      const bitmap = await createImageBitmap(await response.blob());
+      into.set(i.id, bitmap);
+    } catch {}
+  }
+  return into;
+}
 // Decode export layers one at a time at the output resolution, even for a
 // cropped image that was off screen when the export started.
 async function pngData(list, limit) {
   const frames = await gifExportFrames(list);
+  await videoExportFrames(list, frames);
   try {
     const layers = drawLayers(list, limit, false, true, frames);
     let step = layers.next();
@@ -3022,7 +3232,7 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
       dialog(
         "帮助",
         "Ctrl + O 添加任意文件，保存场景时一并打包。\n右键图片、视频、GIF 或文件卡片，选择「另存附件」保存原文件。\n双击附件卡片也可另存。单独拖入场景文件会打开场景。\nCtrl + V 粘贴网址或文字，双击卡片可编辑。\nCtrl + Shift + K 添加网页链接，右键链接可打开网页。\nCtrl + Shift + N 添加文字说明。\nCtrl + Shift + W 打开「嵌入应用窗口…」；选中嵌入卡片后，Ctrl + Alt + D 改为直接放入窗口，Ctrl + Alt + C 改用实时画面。\n直接嵌入的原生窗口与卡片边界完全贴合；打开菜单时嵌入应用保持可见，仅在菜单覆盖处裁切。\n\n" +
-          "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击图像或按空格聚焦，Ctrl + 空格查看全图。\nCtrl + N 添加底层注释框，自动框住所选内容。\n拖动标题可整组移动，双击标题或选中后按 Enter 改名。\nCtrl + 中键拖入注释框可加入分组，拖到框外可移出。按 Esc 取消。\n排列时先排组内素材，再按组排列，注释框自动调整大小。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 Ctrl 拖动四角手柄可非等比缩放（鼠标需在手柄上；卡片内部仍是旋转）。\n图像 → 尺寸 → 重置图像比例可多选恢复源图宽高比（保持中心与面积）。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\n点击播放条右端的倍速，选择视频或 GIF 的播放速度。\nK 播放或暂停，逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\n放大停下后，画面内可见的 GIF（最多同时 4 个；超出时优先选中的、鼠标下的和靠近中心的）都切回原图，其余保持低清代理；视频始终按原文件原画质播放。\n右键图像或视频选择「用 FFmpeg 转换格式…」，选择目标格式并确认后开始转换。\nCtrl + Shift + P 搜索命令。",
+          "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击图像或按空格聚焦，Ctrl + 空格查看全图。\nCtrl + N 添加底层注释框，自动框住所选内容。\n拖动标题可整组移动，双击标题或选中后按 Enter 改名。\nCtrl + 中键拖入注释框可加入分组，拖到框外可移出。按 Esc 取消。\n排列时先排组内素材，再按组排列，注释框自动调整大小。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 Ctrl 拖动四角手柄可非等比缩放（鼠标需在手柄上；卡片内部仍是旋转）。\n图像 → 尺寸 → 重置图像比例可多选恢复源图宽高比（保持中心与面积）。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\n点击播放条右端的倍速，选择视频或 GIF 的播放速度。\nK 播放或暂停，逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\n放大停下后，画面内可见的 GIF（最多同时 4 个；超出时优先选中的、鼠标下的和靠近中心的）都切回原图，其余保持低清代理。\n小图或画面外的视频使用 480 宽低清代理，放大后可见的视频和选中的视频切回原文件高清（视频代理需要 FFmpeg，不可用时自动用原文件）。\n右键图像或视频选择「用 FFmpeg 转换格式…」，选择目标格式并确认后开始转换。\nCtrl + Shift + P 搜索命令。",
         [["关闭"]],
       );
       break;

@@ -54,6 +54,22 @@ pub fn still(m: &Media) -> Result<(&'static str, Vec<u8>)> {
 }
 
 fn first_frame(m: &Media) -> Result<Vec<u8>> {
+    frame_png(m, None)
+}
+
+/// Extract an original-resolution PNG at `seconds`. Video exports use this
+/// while visible players are running their low-resolution proxy.
+pub fn frame_at(m: &Media, seconds: f64) -> Result<Vec<u8>> {
+    if !MOVIES.contains(&m.info.ext.as_str()) {
+        return Err("仅视频支持按时间取帧".into());
+    }
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err("无效的时间点".into());
+    }
+    frame_png(m, Some(seconds))
+}
+
+fn frame_png(m: &Media, at: Option<f64>) -> Result<Vec<u8>> {
     // Use a seekable source for containers with a trailing index. Do not
     // transcode entire movies, even when WebView has no matching decoder.
     let mut temp;
@@ -69,7 +85,8 @@ fn first_frame(m: &Media) -> Result<Vec<u8>> {
         }
     };
     let output = tempfile::Builder::new().suffix(".png").tempfile()?;
-    let mut child = Command::new(ffmpeg())
+    let mut command = Command::new(ffmpeg());
+    command
         .creation_flags(0x08000000)
         .args([
             "-y",
@@ -84,7 +101,11 @@ fn first_frame(m: &Media) -> Result<Vec<u8>> {
             "134217728",
             "-i",
         ])
-        .arg(path)
+        .arg(path);
+    if let Some(seconds) = at {
+        command.args(["-ss", &format!("{seconds:.3}")]);
+    }
+    command
         .args([
             "-map",
             "0:v:0",
@@ -108,8 +129,8 @@ fn first_frame(m: &Media) -> Result<Vec<u8>> {
         .arg(output.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    let mut child = command.spawn()?;
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {

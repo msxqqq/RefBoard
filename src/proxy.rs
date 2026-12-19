@@ -6,6 +6,9 @@
 //! feature uses) under `%LOCALAPPDATA%\RefBoard\GifProxy-v1`. The cache name
 //! is the SHA-256 of the source content plus the requested profile, so it
 //! survives `.rboard` id reassignment and deduplicates identical media.
+//!
+//! The same module also builds lightweight 480-wide H.264 video proxies for
+//! videos that are shown small or off screen; see `render_video`.
 use crate::{
     Result,
     media::{Media, Source},
@@ -35,9 +38,16 @@ pub(crate) const MAX_GENERATORS: usize = 3;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 const TEMP_PREFIX: &str = ".tmp-";
+const VIDEO_PROFILE: &str = "480";
+const VIDEO_WIDTH: u32 = 480;
+const VIDEO_CACHE_LIMIT: u64 = 512 * 1024 * 1024;
+const VIDEO_TIMEOUT: Duration = Duration::from_secs(120);
+const VIDEO_FILTER: &str = "scale=w='min(480,iw)':h=-2:flags=bicubic";
 
 #[cfg(test)]
 static CACHE_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+#[cfg(test)]
+static VIDEO_CACHE_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 fn cache_dir() -> Option<PathBuf> {
     #[cfg(test)]
@@ -50,6 +60,19 @@ fn cache_dir() -> Option<PathBuf> {
 #[cfg(test)]
 pub(crate) fn use_cache_dir(dir: &Path) {
     *CACHE_OVERRIDE.lock().unwrap() = Some(dir.to_path_buf());
+}
+
+#[cfg(test)]
+pub(crate) fn use_video_cache_dir(dir: &Path) {
+    *VIDEO_CACHE_OVERRIDE.lock().unwrap() = Some(dir.to_path_buf());
+}
+
+fn video_cache_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = VIDEO_CACHE_OVERRIDE.lock().unwrap().clone() {
+        return Some(dir);
+    }
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("RefBoard/VideoProxy-v1"))
 }
 
 #[cfg(test)]
@@ -106,7 +129,12 @@ fn is_gif(bytes: &[u8]) -> bool {
 
 fn read_cache(path: &Path) -> Option<Vec<u8>> {
     let bytes = fs::read(path).ok()?;
-    is_gif(&bytes).then_some(bytes)
+    let ok = if path.extension().and_then(|ext| ext.to_str()) == Some("mp4") {
+        is_mp4(&bytes)
+    } else {
+        is_gif(&bytes)
+    };
+    ok.then_some(bytes)
 }
 
 /// Streaming SHA-256 through BCrypt so large GIFs never have to be loaded in
@@ -367,6 +395,9 @@ pub fn trim() {
     if let Some(dir) = cache_dir() {
         trim_dir(&dir, CACHE_LIMIT);
     }
+    if let Some(dir) = video_cache_dir() {
+        trim_video_dir(&dir, VIDEO_CACHE_LIMIT);
+    }
 }
 
 pub(crate) fn trim_dir(dir: &Path, limit: u64) {
@@ -393,6 +424,70 @@ pub(crate) fn trim_dir(dir: &Path, limit: u64) {
         } else if name.starts_with(TEMP_PREFIX) && name.ends_with(".gif") {
             // Leftovers from an interrupted encode are removed once old; a
             // generation running alongside the startup trim must survive.
+            let old = meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= Duration::from_secs(3600));
+            if old {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    cached.sort_unstable_by_key(|(modified, ..)| std::cmp::Reverse(*modified));
+    let mut total = 0u64;
+    for (_, len, path) in cached {
+        total = total.saturating_add(len);
+        if total > limit {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn video_profile(spec: &str) -> Result<u32> {
+    if spec == VIDEO_PROFILE {
+        Ok(VIDEO_WIDTH)
+    } else {
+        Err("无效的视频代理尺寸".into())
+    }
+}
+
+fn is_video_cache_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".mp4") else {
+        return false;
+    };
+    let Some((hash, profile)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && profile == VIDEO_PROFILE
+}
+
+fn trim_video_dir(dir: &Path, limit: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut cached = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if is_video_cache_name(&name) {
+            cached.push((
+                meta.modified().unwrap_or(UNIX_EPOCH),
+                meta.len(),
+                entry.path(),
+            ));
+        } else if name.starts_with(TEMP_PREFIX) && name.ends_with(".mp4") {
             let old = meta
                 .modified()
                 .ok()
@@ -556,6 +651,10 @@ fn ffmpeg_command(input: &Path, output: &Path) -> Command {
 }
 
 fn wait_timeout(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
+    wait_timeout_labeled(child, timeout, "GIF 代理")
+}
+
+fn wait_timeout_labeled(child: &mut Child, timeout: Duration, what: &str) -> Result<ExitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -564,7 +663,7 @@ fn wait_timeout(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err("GIF 代理生成超时".into());
+                    return Err(format!("{what}生成超时").into());
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -685,6 +784,180 @@ pub fn render(item: &Media, spec: &str) -> Result<Vec<u8>> {
     }
     single_flight(&key, &cache, || generate(item, &dir, &cache))?;
     read_cache(&cache).ok_or_else(|| "GIF 代理缓存不可用".into())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoCodec {
+    LibX264,
+    MediaFoundation,
+}
+
+fn video_codec() -> Option<VideoCodec> {
+    static CACHE: OnceLock<Option<VideoCodec>> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let output = Command::new(crate::media::ffmpeg())
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let listing = String::from_utf8_lossy(&output.stdout);
+        let has = |name: &str| {
+            listing
+                .lines()
+                .any(|line| line.split_whitespace().nth(1) == Some(name))
+        };
+        if has("libx264") {
+            Some(VideoCodec::LibX264)
+        } else if has("h264_mf") {
+            Some(VideoCodec::MediaFoundation)
+        } else {
+            None
+        }
+    })
+}
+
+fn video_ffmpeg_command(input: &Path, output: &Path) -> Result<Command> {
+    let codec = video_codec().ok_or("当前 FFmpeg 缺少 H.264 编码器，无法生成视频代理")?;
+    let mut command = Command::new(crate::media::ffmpeg());
+    command
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .args([
+            "-y",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-threads",
+            "2",
+            "-i",
+        ])
+        .arg(input)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-vf",
+            VIDEO_FILTER,
+            "-c:v",
+        ]);
+    match codec {
+        VideoCodec::LibX264 => {
+            command.args([
+                "libx264", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p",
+            ]);
+        }
+        VideoCodec::MediaFoundation => {
+            command.args([
+                "h264_mf",
+                "-rate_control",
+                "quality",
+                "-quality",
+                "80",
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+        }
+    }
+    command
+        .args([
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-movflags",
+            "+faststart",
+            "-sn",
+            "-dn",
+        ])
+        .arg(output);
+    Ok(command)
+}
+
+fn run_video_ffmpeg(input: &Path, output: &Path) -> Result<()> {
+    let mut log = tempfile::tempfile()?;
+    let log_child = log.try_clone()?;
+    let mut command = video_ffmpeg_command(input, output)?;
+    command.stderr(Stdio::from(log_child));
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return Err(format!("无法启动 FFmpeg：{error}").into()),
+    };
+    let status = wait_timeout_labeled(&mut child, VIDEO_TIMEOUT, "视频代理")?;
+    if !status.success() {
+        let mut bytes = Vec::new();
+        let _ = log.seek(SeekFrom::Start(0));
+        let _ = (&mut log).take(4096).read_to_end(&mut bytes);
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(
+                format!("FFmpeg 无法生成视频代理（{}）", status.code().unwrap_or(-1)).into(),
+            );
+        }
+        return Err(format!("FFmpeg 无法生成视频代理：{text}").into());
+    }
+    Ok(())
+}
+
+fn is_mp4(bytes: &[u8]) -> bool {
+    bytes.len() > 32 && &bytes[4..8] == b"ftyp"
+}
+
+fn generate_video(item: &Media, dir: &Path, cache_path: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut temporary;
+    let input = match &item.source {
+        Source::File(path, 0) if path.is_file() => path.as_path(),
+        _ => {
+            temporary = tempfile::Builder::new()
+                .prefix(".refboard-vproxy-in-")
+                .suffix(&format!(".{}", item.info.ext))
+                .tempfile()?;
+            item.copy(0, item.info.size, &mut temporary)?;
+            temporary.flush()?;
+            temporary.path()
+        }
+    };
+    let output = tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .suffix(".mp4")
+        .tempfile_in(dir)?;
+    {
+        let _slot = acquire_slot();
+        run_video_ffmpeg(input, output.path())?;
+    }
+    let bytes = fs::read(output.path())?;
+    if !is_mp4(&bytes) {
+        return Err("FFmpeg 未生成有效的视频代理".into());
+    }
+    output.as_file().sync_all()?;
+    install(output, cache_path)
+}
+
+/// Return a cached 480-wide H.264 proxy for a video, generating it on demand.
+pub fn render_video(item: &Media, spec: &str) -> Result<Vec<u8>> {
+    let width = video_profile(spec)?;
+    if !crate::MOVIES.contains(&item.info.ext.as_str()) {
+        return Err("仅视频支持低清代理".into());
+    }
+    if item.info.size == 0 {
+        return Err("视频数据为空".into());
+    }
+    let dir = video_cache_dir().ok_or("视频代理缓存目录不可用")?;
+    let key = format!("{}-{width}.mp4", hex(&content_hash(item)?));
+    let cache = dir.join(&key);
+    if let Some(bytes) = read_cache(&cache) {
+        return Ok(bytes);
+    }
+    single_flight(&key, &cache, || generate_video(item, &dir, &cache))?;
+    read_cache(&cache).ok_or_else(|| "视频代理缓存不可用".into())
 }
 
 #[cfg(test)]
@@ -843,6 +1116,68 @@ mod tests {
         trim_dir(dir.path(), 1 << 30);
         assert!(dir.path().join(format!("{}-360.gif", hash('c'))).exists());
         trim_dir(&dir.path().join("missing"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_480_video_profile_is_accepted() {
+        assert_eq!(video_profile("480").unwrap(), 480);
+        for bad in ["", "0", "360", "479", "480.0", "720", "abc", "-480"] {
+            assert!(
+                video_profile(bad).is_err(),
+                "profile {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn video_cache_names_are_hash_plus_480_mp4() {
+        let hash = "0123456789abcdef".repeat(4);
+        assert!(is_video_cache_name(&format!("{hash}-480.mp4")));
+        assert!(!is_video_cache_name(&format!("{hash}-360.mp4")));
+        assert!(!is_video_cache_name(&format!("{hash}-480.gif")));
+        assert!(!is_video_cache_name(&format!("{hash}-480.gif.mp4")));
+        assert!(!is_video_cache_name(&format!("{}-480.mp4", &hash[..63])));
+        assert!(!is_video_cache_name(&format!(
+            "{}-480.mp4",
+            hash.to_uppercase()
+        )));
+        assert!(!is_video_cache_name(&format!(
+            ".tmp-{}-480.mp4",
+            &hash[..8]
+        )));
+    }
+
+    #[test]
+    fn video_trim_removes_oldest_entries_and_stale_temps() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let now = SystemTime::now();
+        let write = |age_secs: u64, name: &str, len: usize| -> Result<()> {
+            let path = dir.path().join(name);
+            fs::write(&path, vec![0u8; len])?;
+            let file = fs::File::options().write(true).open(&path)?;
+            file.set_modified(now - Duration::from_secs(age_secs))?;
+            Ok(())
+        };
+        let hash = |c: char| c.to_string().repeat(64);
+        write(300, &format!("{}-480.mp4", hash('a')), 400)?;
+        write(200, &format!("{}-480.mp4", hash('b')), 200)?;
+        write(100, &format!("{}-480.mp4", hash('c')), 300)?;
+        write(7200, ".tmp-stale.mp4", 10)?;
+        write(0, ".tmp-fresh.mp4", 10)?;
+        write(50, "other.txt", 10)?;
+        write(60, "not-a-cache.mp4", 10)?;
+        trim_video_dir(dir.path(), 450);
+        assert!(dir.path().join(format!("{}-480.mp4", hash('c'))).exists());
+        assert!(!dir.path().join(format!("{}-480.mp4", hash('a'))).exists());
+        assert!(!dir.path().join(format!("{}-480.mp4", hash('b'))).exists());
+        assert!(!dir.path().join(".tmp-stale.mp4").exists());
+        assert!(dir.path().join(".tmp-fresh.mp4").exists());
+        assert!(dir.path().join("other.txt").exists());
+        assert!(dir.path().join("not-a-cache.mp4").exists());
+        trim_video_dir(dir.path(), 1 << 30);
+        assert!(dir.path().join(format!("{}-480.mp4", hash('c'))).exists());
+        trim_video_dir(&dir.path().join("missing"), 0);
         Ok(())
     }
 }

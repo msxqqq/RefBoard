@@ -1,7 +1,7 @@
 //! Screen-sized images for large boards. The original Media is never replaced.
 mod formats;
 mod opening;
-pub use formats::still;
+pub use formats::{frame_at, still};
 mod tiles;
 pub use opening::{begin, clear};
 pub fn reset_tiles() {

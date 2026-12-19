@@ -474,6 +474,42 @@ pub fn serve(request: Request<Vec<u8>>, store: &Store) -> Result<Response<Vec<u8
             response.body(data)?
         });
     }
+    // Low-resolution video playback proxy for small / off-screen promises.
+    // The UI fetches the small cached MP4 as a Blob; the original is untouched.
+    if let Some(spec) = request
+        .uri()
+        .query()
+        .and_then(|q| q.strip_prefix("vproxy="))
+    {
+        let data = crate::proxy::render_video(&item, spec)?;
+        let size = data.len() as u64;
+        let response = response
+            .header(CONTENT_TYPE, "video/mp4")
+            .header(ACCEPT_RANGES, "bytes");
+        if request.method() == "HEAD" {
+            return Ok(response.header(CONTENT_LENGTH, size).body(vec![])?);
+        }
+        if let Some(range) = request.headers().get(RANGE) {
+            let Some((start, len)) = byte_range(range.to_str()?, size) else {
+                return Ok(response
+                    .status(416)
+                    .header(CONTENT_RANGE, format!("bytes */{size}"))
+                    .body(vec![])?);
+            };
+            let first = start as usize;
+            let last = first + len as usize;
+            let body = data[first..last].to_vec();
+            return Ok(response
+                .status(206)
+                .header(
+                    CONTENT_RANGE,
+                    format!("bytes {start}-{}/{size}", start + len - 1),
+                )
+                .header(CONTENT_LENGTH, body.len())
+                .body(body)?);
+        }
+        return Ok(response.header(CONTENT_LENGTH, data.len()).body(data)?);
+    }
     // Lightweight GIF timeline: lets the player index frames and time the
     // native/proxy start without downloading and parsing the full GIF in JS.
     if info.ext == "gif" && request.uri().query() == Some("meta") {
@@ -491,6 +527,14 @@ pub fn serve(request: Request<Vec<u8>>, store: &Store) -> Result<Response<Vec<u8
         let (mime, bytes) = crate::preview::still(&item)?;
         return Ok(response
             .header(CONTENT_TYPE, mime)
+            .header(CONTENT_LENGTH, bytes.len())
+            .body(bytes)?);
+    }
+    if let Some(spec) = request.uri().query().and_then(|q| q.strip_prefix("frame=")) {
+        let seconds: f64 = spec.parse().map_err(|_| "无效的时间点")?;
+        let bytes = crate::preview::frame_at(&item, seconds)?;
+        return Ok(response
+            .header(CONTENT_TYPE, "image/png")
             .header(CONTENT_LENGTH, bytes.len())
             .body(bytes)?);
     }
