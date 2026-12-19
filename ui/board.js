@@ -447,6 +447,7 @@ function settlePlayback() {
   if (!nodes.size) return;
   const hidden = document.hidden;
   const focus = single()?.id;
+  const detail = detailGifId(focus);
   // Hysteresis: clips near the edge stay warm through normal zooming and
   // panning, and only decode work that moves well out of view is released.
   // Reactivation still requires entering the viewport.
@@ -460,10 +461,11 @@ function settlePlayback() {
     node.mediaActive = active;
     const playback = node.playback;
     if (playback instanceof GifPlayer) {
-      // Tell the player the current device-pixel footprint so it can prefetch
-      // the lightweight overview proxy only while it is useful, and drop back
-      // to the original when the user zooms in for detail.
-      playback.retarget?.(i, cam[2], devicePixelRatio);
+      // Only the focused GIF (selected, under the pointer, or nearest the
+      // viewport center) may switch to the full-resolution original when
+      // zoomed in. Other playing GIFs stay on the lightweight proxy; loading
+      // many 1080p originals at once was the main source of zoom stutter.
+      playback.retarget?.(i, cam[2], devicePixelRatio, id === detail);
       playback.setActive?.(active);
     } else if (playback instanceof HTMLVideoElement) {
       if (!active) {
@@ -477,6 +479,27 @@ function settlePlayback() {
       }
     }
   }
+}
+function detailGifId(focusId) {
+  const selected = focusId == null ? null : byId(focusId);
+  if (selected && gif(selected)) return selected.id;
+  const el = document.elementFromPoint(mouse[0], mouse[1])?.closest?.(".item");
+  const under = byId(Number(el?.dataset.id));
+  if (under && gif(under) && itemOnScreen(under, 0)) return under.id;
+  // Wheel zoom can be anchored over empty canvas or a non-GIF card; keep one
+  // on-screen GIF sharp near the viewport center instead of switching them all.
+  let best = null,
+    bestDistance = Infinity;
+  for (const i of items) {
+    if (!gif(i) || !itemOnScreen(i, 0)) continue;
+    const [sx, sy] = screen([i.x, i.y]);
+    const distance = (sx - innerWidth / 2) ** 2 + (sy - innerHeight / 2) ** 2;
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = i;
+    }
+  }
+  return best?.id ?? null;
 }
 function schedulePlaybackSettle() {
   if (!visibilityFrame) visibilityFrame = requestAnimationFrame(settlePlayback);
@@ -954,8 +977,7 @@ function syncDirectEmbeds() {
 }
 function syncDirectRects() {
   if (!directItems.size) return;
-  const hide =
-    modal.open || document.hidden || !!$("menus").children.length || !$("busy").hidden || draw;
+  const hide = modal.open || document.hidden || !$("busy").hidden || draw;
   // Native children always paint above WebView2. Collect the DOM layers that
   // are ranked above a card and pass their viewport rectangles as holes for
   // the native window region: selected cards, frame members, other embed
@@ -982,6 +1004,12 @@ function syncDirectRects() {
       if (Number.isFinite(headZ)) above.push({ z: headZ, el: node.embedHead, pad: 0 });
     }
   }
+  // Menus are outside #world and above every card, but they should not make
+  // the whole native application vanish. Keep it visible and cut only the
+  // menu's rectangles out of the native region instead.
+  for (const menu of document.querySelectorAll("#menus .menu")) {
+    above.push({ z: Number.MAX_SAFE_INTEGER, el: menu, pad: 1 });
+  }
   const bounds = above.map((entry) => {
     const r = entry.el.getBoundingClientRect();
     // Selected cards carry 8px handles centered on their corners; include a
@@ -1004,13 +1032,13 @@ function syncDirectRects() {
     const [cx, cy] = screen([i.x, i.y]);
     const sw = i.w * z,
       sh = i.h * z;
-    // Leave a small visible border for the selection outline and resize
-    // handles; it is sized in screen pixels (handles use 1/zoom scaling).
-    const inset = Math.max(5, 4 / Math.max(0.05, z) + 1.5);
-    const left = Math.round(cx - sw / 2 + inset),
-      top = Math.round(cy - sh / 2 + inset);
-    const w = Math.max(1, Math.round(sw - inset * 2)),
-      h = Math.max(1, Math.round(sh - inset * 2));
+    // The native window must fill the card boundary exactly at every card
+    // size and zoom (no fixed screen-pixel border). Selected corner handles
+    // are protected by small region cut-outs below, not by shrinking the app.
+    const left = Math.round(cx - sw / 2),
+      top = Math.round(cy - sh / 2);
+    const w = Math.max(1, Math.round(sw)),
+      h = Math.max(1, Math.round(sh));
     const visible =
       !hide &&
       i.angle === 0 &&
@@ -1022,18 +1050,29 @@ function syncDirectRects() {
     const occluders = [];
     if (visible) {
       const seen = new Set();
-      for (const r of bounds) {
-        if (!(r.z > directZ)) continue;
-        const l = Math.max(left, Math.floor(r.l)),
-          t = Math.max(top, Math.floor(r.t)),
-          rr = Math.min(left + w, Math.ceil(r.r)),
-          bb = Math.min(top + h, Math.ceil(r.b));
-        if (rr <= l || bb <= t) continue;
-        const rect = [l, t, rr, bb],
-          k = rect.join(",");
-        if (seen.has(k)) continue;
-        seen.add(k);
+      const cut = (l, t, r, b) => {
+        const ll = Math.max(left, Math.floor(l)),
+          tt = Math.max(top, Math.floor(t)),
+          rr = Math.min(left + w, Math.ceil(r)),
+          bb = Math.min(top + h, Math.ceil(b));
+        if (rr <= ll || bb <= tt) return;
+        const rect = [ll, tt, rr, bb],
+          key = rect.join(",");
+        if (seen.has(key)) return;
+        seen.add(key);
         occluders.push(rect);
+      };
+      for (const r of bounds) {
+        if (r.z > directZ) cut(r.l, r.t, r.r, r.b);
+      }
+      // A selected direct card's own handles belong above its native canvas:
+      // cut only their small corner boxes, leaving the app visible to the edge.
+      if (selection.has(id)) {
+        for (const handle of node.querySelectorAll(".handle")) {
+          const hr = handle.getBoundingClientRect();
+          if (hr.width > 0 && hr.height > 0)
+            cut(hr.left - 1, hr.top - 1, hr.right + 1, hr.bottom + 1);
+        }
       }
       occluders.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3]);
       if (occluders.length > 96) occluders.length = 96;
@@ -1662,7 +1701,8 @@ document.onwheel = (e) => {
   e.preventDefault();
   if (ratesOpen()) closeRates();
   if (gesture?.mode === "regroup") return;
-  zoom(point(e), Math.exp(-clamp(e.deltaY, -300, 300) * 0.0017));
+  mouse = point(e);
+  zoom(mouse, Math.exp(-clamp(e.deltaY, -300, 300) * 0.0017));
 };
 document.onpointerdown = (e) => {
   if (ratesOpen() && !e.target.closest("#speedControl")) closeRates();
@@ -2970,8 +3010,8 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
     case "help":
       dialog(
         "帮助",
-        "Ctrl + O 添加任意文件，保存场景时一并打包。\n右键图片、视频、GIF 或文件卡片，选择「另存附件」保存原文件。\n双击附件卡片也可另存。单独拖入场景文件会打开场景。\nCtrl + V 粘贴网址或文字，双击卡片可编辑。\nCtrl + Shift + K 添加网页链接，右键链接可打开网页。\nCtrl + Shift + N 添加文字说明。\nCtrl + Shift + W 打开「嵌入应用窗口…」；选中嵌入卡片后，Ctrl + Alt + D 改为直接放入窗口，Ctrl + Alt + C 改用实时画面。\n\n" +
-          "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击图像或按空格聚焦，Ctrl + 空格查看全图。\nCtrl + N 添加底层注释框，自动框住所选内容。\n拖动标题可整组移动，双击标题或选中后按 Enter 改名。\nCtrl + 中键拖入注释框可加入分组，拖到框外可移出。按 Esc 取消。\n排列时先排组内素材，再按组排列，注释框自动调整大小。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 Ctrl 拖动四角手柄可非等比缩放（鼠标需在手柄上；卡片内部仍是旋转）。\n图像 → 尺寸 → 重置图像比例可多选恢复源图宽高比（保持中心与面积）。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\n点击播放条右端的倍速，选择视频或 GIF 的播放速度。\nK 播放或暂停，逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\n右键图像或视频选择「用 FFmpeg 转换格式…」，选择目标格式并确认后开始转换。\nCtrl + Shift + P 搜索命令。",
+        "Ctrl + O 添加任意文件，保存场景时一并打包。\n右键图片、视频、GIF 或文件卡片，选择「另存附件」保存原文件。\n双击附件卡片也可另存。单独拖入场景文件会打开场景。\nCtrl + V 粘贴网址或文字，双击卡片可编辑。\nCtrl + Shift + K 添加网页链接，右键链接可打开网页。\nCtrl + Shift + N 添加文字说明。\nCtrl + Shift + W 打开「嵌入应用窗口…」；选中嵌入卡片后，Ctrl + Alt + D 改为直接放入窗口，Ctrl + Alt + C 改用实时画面。\n直接嵌入的原生窗口与卡片边界完全贴合；打开菜单时嵌入应用保持可见，仅在菜单覆盖处裁切。\n\n" +
+          "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击图像或按空格聚焦，Ctrl + 空格查看全图。\nCtrl + N 添加底层注释框，自动框住所选内容。\n拖动标题可整组移动，双击标题或选中后按 Enter 改名。\nCtrl + 中键拖入注释框可加入分组，拖到框外可移出。按 Esc 取消。\n排列时先排组内素材，再按组排列，注释框自动调整大小。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 Ctrl 拖动四角手柄可非等比缩放（鼠标需在手柄上；卡片内部仍是旋转）。\n图像 → 尺寸 → 重置图像比例可多选恢复源图宽高比（保持中心与面积）。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\n点击播放条右端的倍速，选择视频或 GIF 的播放速度。\nK 播放或暂停，逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\n放大时只有焦点 GIF（选中的、鼠标所在或最靠近视口中心的一个）切回原图，其余继续使用低清代理以保证连续缩放流畅。\n右键图像或视频选择「用 FFmpeg 转换格式…」，选择目标格式并确认后开始转换。\nCtrl + Shift + P 搜索命令。",
         [["关闭"]],
       );
       break;
@@ -3330,6 +3370,7 @@ function menu(pos, extractAsset = single()?.asset) {
     if (parent && x + m.offsetWidth > innerWidth) x = parent.offsetLeft - m.offsetWidth;
     m.style.left = clamp(x, 2, innerWidth - m.offsetWidth - 2) + "px";
     m.style.top = clamp(y, 2, innerHeight - m.offsetHeight - 2) + "px";
+    syncDirectRects();
   }
   show(root, pos, 0);
   syncDirectRects();

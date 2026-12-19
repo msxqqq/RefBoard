@@ -350,10 +350,12 @@ class GifPlayer {
   // Board-facing hint (safe to call on every settle/view):
   //   retarget(cssLongEdge)       css long edge; current devicePixelRatio is applied
   //   retarget(item, zoom, dpr)   Math.max(item.w, item.h) * zoom * dpr
+  //   retarget(..., allowOriginal) when false, stay on the lightweight proxy even
+  //                                if the display is large (non-focused GIFs)
   //   retarget()                  measure the element itself
   // It updates the preference and starts prefetching. An already-playing native
   // image changes source only at its next loop boundary.
-  retarget(itemOrEdge, zoom = 1, dpr) {
+  retarget(itemOrEdge, zoom = 1, dpr, allowOriginal = true) {
     if (this.disposed) return this.proxyWanted === true;
     const ratio =
       typeof dpr === "number" && dpr > 0
@@ -377,7 +379,10 @@ class GifPlayer {
     if (edge == null) return this.resolveProxyTarget();
     this.proxyEdge = edge;
     this.proxyExplicit = true;
-    this.proxyWanted = edge <= PROXY_MAX_EDGE;
+    // Only one focused GIF is allowed to load the full-resolution original at
+    // large zoom. Other playing GIFs stay on the 360p proxy so zooming does
+    // not trigger a storm of simultaneous 1080p animated GIF decodes.
+    this.proxyWanted = allowOriginal === false || edge <= PROXY_MAX_EDGE;
     if (this.proxyWanted) {
       if (!this.proxyFailed) this.requestProxy();
     } else {
