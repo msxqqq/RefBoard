@@ -53,6 +53,19 @@ pub fn still(m: &Media) -> Result<(&'static str, Vec<u8>)> {
     Ok(("image/png", first_frame(m)?))
 }
 
+/// Small PSD previews for the normal preview pyramid. Decoding a PSD's merged
+/// composite is expensive, so it shares `still`'s semaphore and reads the same
+/// source while producing a much smaller bitmap for overview/loading states.
+pub fn psd_preview(m: &Media, side: usize) -> Result<Vec<u8>> {
+    let mut busy = AVAILABLE
+        .wait_while(BUSY.lock().unwrap(), |n| *n >= 2)
+        .unwrap();
+    *busy += 1;
+    drop(busy);
+    let _slot = Slot;
+    psd_at(m, side)
+}
+
 fn first_frame(m: &Media) -> Result<Vec<u8>> {
     frame_png(m, None)
 }
@@ -174,11 +187,14 @@ fn bytes<const N: usize>(input: &mut impl Read) -> Result<[u8; N]> {
     Ok(data)
 }
 fn dimensions(w: usize, h: usize) -> Result<(usize, usize)> {
+    dimensions_at(w, h, SIDE)
+}
+fn dimensions_at(w: usize, h: usize, side_limit: usize) -> Result<(usize, usize)> {
     if w == 0 || h == 0 || w.max(h) > 65535 || w * h > PIXELS {
         return Err("图像尺寸超出预览范围".into());
     }
     let side = w.max(h);
-    let resize = |n: usize| ((n * side.min(SIDE) + side / 2) / side).max(1);
+    let resize = |n: usize| ((n * side.min(side_limit) + side / 2) / side).max(1);
     Ok((resize(w), resize(h)))
 }
 
@@ -286,6 +302,9 @@ fn unpack(mut encoded: &[u8], mut row: &mut [u8]) -> Result<()> {
     Ok(())
 }
 fn psd(m: &Media) -> Result<Vec<u8>> {
+    psd_at(m, SIDE)
+}
+fn psd_at(m: &Media, side_limit: usize) -> Result<Vec<u8>> {
     let mut cursor = Reader(m, 0);
     let head = bytes::<26>(&mut cursor)?;
     if &head[..6] != b"8BPS\0\x01" {
@@ -301,7 +320,7 @@ fn psd(m: &Media) -> Result<Vec<u8>> {
         3 => 3,
         _ => return Err("不支持的 PSD 颜色模式".into()),
     };
-    let (ow, oh) = dimensions(w, h)?;
+    let (ow, oh) = dimensions_at(w, h, side_limit)?;
     if !(colors..=56).contains(&channels) || !matches!(depth, 8 | 16) {
         return Err("不支持的 PSD 通道".into());
     }

@@ -32,20 +32,30 @@ use windows_sys::Win32::Security::Cryptography::{
 const PROFILE: &str = "360";
 const PROFILE_WIDTH: u32 = 360;
 const FILTER: &str = "fps=15,scale=360:-2:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle";
+/// Adaptive GIF ladder. Unlike the legacy 360-wide 15 fps overview proxy,
+/// these tiers keep the source frame count and delays so zoom handoffs can
+/// cross-fade two resolutions showing the same logical frame.
+pub(crate) const GIF_WIDTHS: &[u32] = &[480, 640, 800, 960, 1200, 1440, 1920, 2560];
 const CACHE_LIMIT: u64 = 512 * 1024 * 1024;
+const GIF_LADDER_CACHE_LIMIT: u64 = 512 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
+const GIF_LADDER_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) const MAX_GENERATORS: usize = 3;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 const TEMP_PREFIX: &str = ".tmp-";
-const VIDEO_PROFILE: &str = "480";
-const VIDEO_WIDTH: u32 = 480;
+/// Video decode ladder. The UI picks the smallest tier whose width covers the
+/// card's on-screen width in device pixels (falling back to the original once
+/// no tier is smaller than the source). Every tier keeps the source timeline,
+/// frame rate and timestamps so two tiers can be frame-locked during a handoff.
+pub(crate) const VIDEO_WIDTHS: &[u32] = &[480, 640, 800, 960, 1200, 1440, 1920, 2560];
 const VIDEO_CACHE_LIMIT: u64 = 512 * 1024 * 1024;
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(120);
-const VIDEO_FILTER: &str = "scale=w='min(480,iw)':h=-2:flags=bicubic";
 
 #[cfg(test)]
 static CACHE_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+#[cfg(test)]
+static GIF_LADDER_CACHE_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
 #[cfg(test)]
 static VIDEO_CACHE_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
@@ -65,6 +75,18 @@ pub(crate) fn use_cache_dir(dir: &Path) {
 #[cfg(test)]
 pub(crate) fn use_video_cache_dir(dir: &Path) {
     *VIDEO_CACHE_OVERRIDE.lock().unwrap() = Some(dir.to_path_buf());
+}
+#[cfg(test)]
+pub(crate) fn use_gif_ladder_cache_dir(dir: &Path) {
+    *GIF_LADDER_CACHE_OVERRIDE.lock().unwrap() = Some(dir.to_path_buf());
+}
+
+fn gif_ladder_cache_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = GIF_LADDER_CACHE_OVERRIDE.lock().unwrap().clone() {
+        return Some(dir);
+    }
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("RefBoard/GifProxyLadder-v1"))
 }
 
 fn video_cache_dir() -> Option<PathBuf> {
@@ -395,6 +417,9 @@ pub fn trim() {
     if let Some(dir) = cache_dir() {
         trim_dir(&dir, CACHE_LIMIT);
     }
+    if let Some(dir) = gif_ladder_cache_dir() {
+        trim_dir(&dir, GIF_LADDER_CACHE_LIMIT);
+    }
     if let Some(dir) = video_cache_dir() {
         trim_video_dir(&dir, VIDEO_CACHE_LIMIT);
     }
@@ -445,11 +470,14 @@ pub(crate) fn trim_dir(dir: &Path, limit: u64) {
 }
 
 fn video_profile(spec: &str) -> Result<u32> {
-    if spec == VIDEO_PROFILE {
-        Ok(VIDEO_WIDTH)
-    } else {
-        Err("无效的视频代理尺寸".into())
-    }
+    spec.parse::<u32>()
+        .ok()
+        .filter(|width| VIDEO_WIDTHS.contains(width) && width.to_string() == spec)
+        .ok_or_else(|| "无效的视频代理尺寸".into())
+}
+
+fn video_filter(width: u32) -> String {
+    format!("scale=w='min({width},iw)':h=-2:flags=bicubic")
 }
 
 fn is_video_cache_name(name: &str) -> bool {
@@ -459,11 +487,15 @@ fn is_video_cache_name(name: &str) -> bool {
     let Some((hash, profile)) = stem.rsplit_once('-') else {
         return false;
     };
+    let Ok(width) = profile.parse::<u32>() else {
+        return false;
+    };
     hash.len() == 64
         && hash
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        && profile == VIDEO_PROFILE
+        && VIDEO_WIDTHS.contains(&width)
+        && width.to_string() == profile
 }
 
 fn trim_video_dir(dir: &Path, limit: u64) {
@@ -626,6 +658,10 @@ fn single_flight(key: &str, path: &Path, build: impl FnOnce() -> Result<()>) -> 
 }
 
 fn ffmpeg_command(input: &Path, output: &Path) -> Command {
+    ffmpeg_command_filtered(input, output, FILTER)
+}
+
+fn ffmpeg_command_filtered(input: &Path, output: &Path, filter: &str) -> Command {
     let mut command = Command::new(crate::media::ffmpeg());
     // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS: a cold board can start
     // several encoders, and they must not compete with playback or the UI.
@@ -645,7 +681,7 @@ fn ffmpeg_command(input: &Path, output: &Path) -> Command {
             "-i",
         ])
         .arg(input)
-        .args(["-vf", FILTER, "-loop", "0", "-threads", "2"])
+        .args(["-vf", filter, "-loop", "0", "-threads", "2"])
         .arg(output);
     command
 }
@@ -676,18 +712,18 @@ fn wait_timeout_labeled(child: &mut Child, timeout: Duration, what: &str) -> Res
     }
 }
 
-fn run_ffmpeg(input: &Path, output: &Path) -> Result<()> {
+fn run_ffmpeg(input: &Path, output: &Path, filter: &str, timeout: Duration) -> Result<()> {
     // stderr goes to an anonymous file: `-loglevel error` stays small, and a
     // file cannot fill up and block FFmpeg the way an unread pipe would.
     let mut log = tempfile::tempfile()?;
     let log_child = log.try_clone()?;
-    let mut command = ffmpeg_command(input, output);
+    let mut command = ffmpeg_command_filtered(input, output, filter);
     command.stderr(Stdio::from(log_child));
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return Err(format!("无法启动 FFmpeg：{error}").into()),
     };
-    let status = wait_timeout(&mut child, TIMEOUT)?;
+    let status = wait_timeout(&mut child, timeout)?;
     if !status.success() {
         let mut bytes = Vec::new();
         let _ = log.seek(SeekFrom::Start(0));
@@ -732,7 +768,13 @@ fn install(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
     }
 }
 
-fn generate(item: &Media, dir: &Path, cache_path: &Path) -> Result<()> {
+fn generate(
+    item: &Media,
+    dir: &Path,
+    cache_path: &Path,
+    filter: &str,
+    timeout: Duration,
+) -> Result<()> {
     fs::create_dir_all(dir)?;
     // Embedded sources (Shared/Board/Bytes/Database) need a real seekable file
     // for FFmpeg; plain File sources can be passed straight through.
@@ -757,7 +799,7 @@ fn generate(item: &Media, dir: &Path, cache_path: &Path) -> Result<()> {
         let _slot = acquire_slot();
         #[cfg(test)]
         stats::GENERATED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        run_ffmpeg(input, output.path())?;
+        run_ffmpeg(input, output.path(), filter, timeout)?;
     }
     let bytes = fs::read(output.path())?;
     if !is_gif(&bytes) {
@@ -769,21 +811,56 @@ fn generate(item: &Media, dir: &Path, cache_path: &Path) -> Result<()> {
 
 /// Return the cached 360-wide GIF proxy for `spec`, generating it on demand.
 pub fn render(item: &Media, spec: &str) -> Result<Vec<u8>> {
-    let width = profile(spec)?;
     if item.info.ext != "gif" {
         return Err("仅 GIF 支持低清代理".into());
     }
     if item.info.size == 0 {
         return Err("GIF 数据为空".into());
     }
+    if spec != PROFILE {
+        return render_gif_ladder(item, spec);
+    }
+    let width = profile(spec)?;
     let dir = cache_dir().ok_or("GIF 代理缓存目录不可用")?;
     let key = format!("{}-{width}.gif", hex(&content_hash(item)?));
     let cache = dir.join(&key);
     if let Some(bytes) = read_cache(&cache) {
         return Ok(bytes);
     }
-    single_flight(&key, &cache, || generate(item, &dir, &cache))?;
+    single_flight(&key, &cache, || {
+        generate(item, &dir, &cache, FILTER, TIMEOUT)
+    })?;
     read_cache(&cache).ok_or_else(|| "GIF 代理缓存不可用".into())
+}
+
+fn gif_ladder_width(spec: &str) -> Result<u32> {
+    spec.parse::<u32>()
+        .ok()
+        .filter(|width| GIF_WIDTHS.contains(width) && width.to_string() == spec)
+        .ok_or_else(|| "无效的 GIF 自适应尺寸".into())
+}
+
+fn gif_ladder_filter(width: u32) -> String {
+    format!(
+        "scale=w='min({width},iw)':h=-2:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
+    )
+}
+
+/// Adaptive GIF tier that keeps the source frame count/delays (no fps filter)
+/// so two adjacent tiers display the same frame index at the same time.
+fn render_gif_ladder(item: &Media, spec: &str) -> Result<Vec<u8>> {
+    let width = gif_ladder_width(spec)?;
+    let dir = gif_ladder_cache_dir().ok_or("GIF 自适应代理缓存目录不可用")?;
+    let key = format!("{}-{width}.gif", hex(&content_hash(item)?));
+    let cache = dir.join(&key);
+    if let Some(bytes) = read_cache(&cache) {
+        return Ok(bytes);
+    }
+    let filter = gif_ladder_filter(width);
+    single_flight(&key, &cache, || {
+        generate(item, &dir, &cache, &filter, GIF_LADDER_TIMEOUT)
+    })?;
+    read_cache(&cache).ok_or_else(|| "GIF 自适应代理缓存不可用".into())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -819,7 +896,7 @@ fn video_codec() -> Option<VideoCodec> {
     })
 }
 
-fn video_ffmpeg_command(input: &Path, output: &Path) -> Result<Command> {
+fn video_ffmpeg_command(input: &Path, output: &Path, width: u32) -> Result<Command> {
     let codec = video_codec().ok_or("当前 FFmpeg 缺少 H.264 编码器，无法生成视频代理")?;
     let mut command = Command::new(crate::media::ffmpeg());
     command
@@ -838,19 +915,17 @@ fn video_ffmpeg_command(input: &Path, output: &Path) -> Result<Command> {
             "-i",
         ])
         .arg(input)
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0?",
-            "-vf",
-            VIDEO_FILTER,
-            "-c:v",
-        ]);
+        .arg("-map")
+        .arg("0:v:0")
+        .arg("-map")
+        .arg("0:a:0?")
+        .arg("-vf")
+        .arg(video_filter(width))
+        .arg("-c:v");
     match codec {
         VideoCodec::LibX264 => {
             command.args([
-                "libx264", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p",
+                "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
             ]);
         }
         VideoCodec::MediaFoundation => {
@@ -859,7 +934,7 @@ fn video_ffmpeg_command(input: &Path, output: &Path) -> Result<Command> {
                 "-rate_control",
                 "quality",
                 "-quality",
-                "80",
+                "85",
                 "-pix_fmt",
                 "yuv420p",
             ]);
@@ -880,10 +955,10 @@ fn video_ffmpeg_command(input: &Path, output: &Path) -> Result<Command> {
     Ok(command)
 }
 
-fn run_video_ffmpeg(input: &Path, output: &Path) -> Result<()> {
+fn run_video_ffmpeg(input: &Path, output: &Path, width: u32) -> Result<()> {
     let mut log = tempfile::tempfile()?;
     let log_child = log.try_clone()?;
-    let mut command = video_ffmpeg_command(input, output)?;
+    let mut command = video_ffmpeg_command(input, output, width)?;
     command.stderr(Stdio::from(log_child));
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -910,7 +985,7 @@ fn is_mp4(bytes: &[u8]) -> bool {
     bytes.len() > 32 && &bytes[4..8] == b"ftyp"
 }
 
-fn generate_video(item: &Media, dir: &Path, cache_path: &Path) -> Result<()> {
+fn generate_video(item: &Media, dir: &Path, cache_path: &Path, width: u32) -> Result<()> {
     fs::create_dir_all(dir)?;
     let mut temporary;
     let input = match &item.source {
@@ -931,7 +1006,7 @@ fn generate_video(item: &Media, dir: &Path, cache_path: &Path) -> Result<()> {
         .tempfile_in(dir)?;
     {
         let _slot = acquire_slot();
-        run_video_ffmpeg(input, output.path())?;
+        run_video_ffmpeg(input, output.path(), width)?;
     }
     let bytes = fs::read(output.path())?;
     if !is_mp4(&bytes) {
@@ -956,7 +1031,7 @@ pub fn render_video(item: &Media, spec: &str) -> Result<Vec<u8>> {
     if let Some(bytes) = read_cache(&cache) {
         return Ok(bytes);
     }
-    single_flight(&key, &cache, || generate_video(item, &dir, &cache))?;
+    single_flight(&key, &cache, || generate_video(item, &dir, &cache, width))?;
     read_cache(&cache).ok_or_else(|| "视频代理缓存不可用".into())
 }
 
@@ -1011,6 +1086,26 @@ mod tests {
         for bad in ["", "0", "72", "359", "360.0", "720", "abc", "-360", "+360"] {
             assert!(profile(bad).is_err(), "profile {bad:?} must be rejected");
         }
+    }
+
+    #[test]
+    fn gif_ladder_profiles_keep_the_source_timeline() {
+        assert_eq!(gif_ladder_width("480").unwrap(), 480);
+        assert_eq!(gif_ladder_width("1440").unwrap(), 1440);
+        for bad in ["", "0", "360", "720", "480.0", "abc", "-480", "0480"] {
+            assert!(
+                gif_ladder_width(bad).is_err(),
+                "ladder profile {bad:?} must be rejected"
+            );
+        }
+        let filter = gif_ladder_filter(960);
+        assert!(filter.contains("min(960,iw)"));
+        assert!(filter.contains("max_colors=256"));
+        assert!(!filter.contains("fps=15"));
+        assert_eq!(
+            video_filter(960),
+            "scale=w='min(960,iw)':h=-2:flags=bicubic"
+        );
     }
 
     #[test]
@@ -1120,9 +1215,13 @@ mod tests {
     }
 
     #[test]
-    fn only_the_480_video_profile_is_accepted() {
-        assert_eq!(video_profile("480").unwrap(), 480);
-        for bad in ["", "0", "360", "479", "480.0", "720", "abc", "-480"] {
+    fn only_the_ladder_video_profiles_are_accepted() {
+        for width in VIDEO_WIDTHS {
+            assert_eq!(video_profile(&width.to_string()).unwrap(), *width);
+        }
+        for bad in [
+            "", "0", "360", "479", "480.0", "abc", "-480", "0480", "99999",
+        ] {
             assert!(
                 video_profile(bad).is_err(),
                 "profile {bad:?} must be rejected"
@@ -1131,10 +1230,14 @@ mod tests {
     }
 
     #[test]
-    fn video_cache_names_are_hash_plus_480_mp4() {
+    fn video_cache_names_accept_only_ladder_widths() {
         let hash = "0123456789abcdef".repeat(4);
         assert!(is_video_cache_name(&format!("{hash}-480.mp4")));
+        assert!(is_video_cache_name(&format!("{hash}-960.mp4")));
+        assert!(is_video_cache_name(&format!("{hash}-2560.mp4")));
         assert!(!is_video_cache_name(&format!("{hash}-360.mp4")));
+        assert!(!is_video_cache_name(&format!("{hash}-0480.mp4")));
+        assert!(!is_video_cache_name(&format!("{hash}-999.mp4")));
         assert!(!is_video_cache_name(&format!("{hash}-480.gif")));
         assert!(!is_video_cache_name(&format!("{hash}-480.gif.mp4")));
         assert!(!is_video_cache_name(&format!("{}-480.mp4", &hash[..63])));

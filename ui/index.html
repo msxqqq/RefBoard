@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; img-src 'self' data: blob: http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:*; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'"
+      content="default-src 'self'; img-src 'self' data: blob: http://127.0.0.1:*; connect-src 'self' blob: http://127.0.0.1:*; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'"
     />
     <link rel="stylesheet" href="style.css" />
     <title>RefBoard</title>
@@ -78,6 +78,7 @@
     </header>
     <div id="menus"></div>
     <div id="toast" hidden></div>
+    <div id="loading" hidden></div>
     <div id="busy" hidden></div>
     <dialog id="modal">
       <h3></h3>

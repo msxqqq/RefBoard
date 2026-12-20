@@ -181,6 +181,16 @@ pub fn render(media: &Media, spec: &str) -> Result<Vec<u8>> {
     {
         return Ok(bytes);
     }
+    if media.info.ext == "psd" {
+        let side = match spec {
+            "160" => 160,
+            "512" => 512,
+            "1024" => 1024,
+            "2048" => 2048,
+            _ => return Err("无效 PSD 预览尺寸".into()),
+        };
+        return formats::psd_preview(media, side);
+    }
     decode(media, spec)
 }
 

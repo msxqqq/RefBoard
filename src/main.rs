@@ -16,6 +16,7 @@ use rfd::FileDialog;
 use scene::{Loaded, Scene};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     env, fs,
     io::Write,
     os::windows::process::CommandExt,
@@ -40,6 +41,7 @@ enum Msg {
     Loaded(PathBuf, Loaded),
     Saved(PathBuf),
     Failed(String),
+    Added(Vec<(Media, Value)>, usize, Value),
     Converted(u64, Media),
     ClipboardCopied { token: String, seq: u32 },
     ClipboardCopyFailed { token: String, error: String },
@@ -133,9 +135,11 @@ struct App {
     dir: PathBuf,
     next: u64,
     busy: bool,
+    loading: bool,
     dirty: bool,
     drag_origin: Option<tao::dpi::PhysicalPosition<i32>>,
     overlay: overlay::Overlay,
+    deferred_drops: VecDeque<(Vec<PathBuf>, Value)>,
 }
 impl App {
     fn notify(&self, v: Value) {
@@ -179,6 +183,19 @@ impl App {
             let _ = proxy.send_event(msg);
         });
     }
+    /// A non-blocking loading task: the window and cards stay interactive.
+    /// Backend input is still guarded by `busy`, but window movement and
+    /// pointer-driven edits are allowed through the busy allowlist below.
+    fn task_loading(&mut self, label: &str, job: impl FnOnce() -> Result<Msg> + Send + 'static) {
+        self.busy = true;
+        self.loading = true;
+        self.notify(json!({"event":"loading","text":label}));
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let msg = job().unwrap_or_else(|e| Msg::Failed(e.to_string()));
+            let _ = proxy.send_event(msg);
+        });
+    }
     fn add(&mut self, assets: Vec<Media>, position: Value) {
         let infos: Vec<_> = assets.iter().map(Media::ui_info).collect();
         self.store
@@ -191,7 +208,7 @@ impl App {
         if paths.is_empty() {
             return Ok(());
         }
-        if self.busy {
+        if self.busy || self.startup.is_some() {
             return Err("请等待当前操作完成".into());
         }
         if let [board] = paths.as_slice()
@@ -220,31 +237,82 @@ impl App {
             }
         }
         let count = all.len();
-        let mut assets = vec![];
-        for path in all {
-            self.next += 1;
-            if let Ok(m) = Media::from_path(path, self.next) {
-                assets.push(m)
-            }
-        }
-        if assets.is_empty() {
+        if count == 0 {
             return Err("未找到可读取的文件".into());
         }
-        if count != assets.len() {
-            self.notify(json!({"event":"toast","text":format!("跳过 {} 个无法读取的文件",count-assets.len())}))
-        }
-        self.add(assets, position);
+        // Reserve IDs on the UI thread, then do the filesystem metadata and
+        // header-dimension reads in the worker. Reading many large headers
+        // synchronously here used to delay drag/window input.
+        let base = self.next + 1;
+        self.next += count as u64;
+        let label = if count == 1 {
+            "正在读取文件…".to_string()
+        } else {
+            format!("正在读取 {count} 个文件…")
+        };
+        self.task_loading(&label, move || {
+            let mut assets = vec![];
+            let mut skipped = 0usize;
+            for (index, path) in all.into_iter().enumerate() {
+                let id = base + index as u64;
+                match Media::from_path(path, id) {
+                    Ok(m) => {
+                        let info = m.ui_info();
+                        assets.push((m, info));
+                    }
+                    Err(_) => skipped += 1,
+                }
+            }
+            Ok(Msg::Added(assets, skipped, position))
+        });
         Ok(())
+    }
+    /// A drop while a load/save is in flight must never fail hard or block the
+    /// UI thread. Queue it and add it as soon as the current operation ends.
+    fn queue_files(&mut self, paths: Vec<PathBuf>, position: Value) -> Result<()> {
+        if self.busy {
+            self.deferred_drops.push_back((paths, position));
+            self.notify(json!({
+                "event":"toast",
+                "text":"正在加载，拖入的文件会在当前操作完成后添加"
+            }));
+            return Ok(());
+        }
+        self.files(paths, position)
+    }
+    fn drain_deferred(&mut self) {
+        while !self.busy && self.startup.is_none() {
+            let Some((paths, position)) = self.deferred_drops.pop_front() else {
+                break;
+            };
+            if let Err(error) = self.files(paths, position) {
+                self.notify(json!({"event":"error","text":error.to_string()}));
+            }
+        }
     }
     fn input(&mut self, v: Value) -> Result<()> {
         let kind = v["kind"].as_str().unwrap_or("");
-        if self.busy && !matches!(kind, "endMove" | "resize" | "minimize" | "dirty" | "pass") {
+        if self.busy
+            && !matches!(
+                kind,
+                "endMove"
+                    | "resize"
+                    | "minimize"
+                    | "maximize"
+                    | "shiftWindow"
+                    | "opacity"
+                    | "exit"
+                    | "dirty"
+                    | "pass"
+                    | "addPaths"
+            )
+        {
             return Ok(());
         }
         match kind {
             "ready" => {
                 if let Some(worker) = self.startup.take() {
-                    self.task("正在打开场景…", move || {
+                    self.task_loading("正在打开场景…", move || {
                         worker.join().map_err(|_| "场景读取中断")?
                     });
                 } else {
@@ -268,6 +336,18 @@ impl App {
                 {
                     self.attach(paths, v["position"].clone())?;
                 }
+            }
+            "addPaths" => {
+                let paths: Vec<PathBuf> = v["paths"]
+                    .as_array()
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(Value::as_str)
+                            .map(PathBuf::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.queue_files(paths, v["position"].clone())?;
             }
             "copyMedia" => {
                 let token = v["token"].as_str().unwrap_or("").to_string();
@@ -457,7 +537,7 @@ impl App {
             "load" => {
                 if let Some(path) = self.pending.pop() {
                     let next = self.next;
-                    self.task("正在打开场景…", move || load_scene(path, next));
+                    self.task_loading("正在打开场景…", move || load_scene(path, next));
                 }
             }
             "new" => {
@@ -682,7 +762,7 @@ impl App {
             Msg::Drop(paths, (x, y)) => {
                 self.notify(json!({"event":"hover","active":false}));
                 let scale = self.win.scale_factor();
-                return self.files(paths, json!([x as f64 / scale, y as f64 / scale]));
+                return self.queue_files(paths, json!([x as f64 / scale, y as f64 / scale]));
             }
             Msg::ClipboardCopied { .. } | Msg::ClipboardCopyFailed { .. } => {}
             Msg::EmbedSize { .. }
@@ -691,7 +771,11 @@ impl App {
             | Msg::EmbedStarted { .. } => {}
             _ => {
                 self.busy = false;
-                self.notify(json!({"event":"busy","text":""}))
+                self.notify(json!({"event":"busy","text":""}));
+                if self.loading {
+                    self.loading = false;
+                    self.notify(json!({"event":"loading","text":""}));
+                }
             }
         }
         match msg {
@@ -735,6 +819,26 @@ impl App {
                     .collect();
                 drop(store);
                 self.notify(json!({"event":"loaded","items":data.scene.items,"camera":data.scene.camera,"layerOrder":data.scene.layer_order,"assets":infos,"pur":pur,"skipped":data.skipped}))
+            }
+            Msg::Added(assets, skipped, position) => {
+                let mut store = self.store.lock().unwrap();
+                let mut infos = Vec::with_capacity(assets.len());
+                for (media, info) in assets {
+                    store.insert(media.info.id, media);
+                    infos.push(info);
+                }
+                drop(store);
+                if skipped > 0 {
+                    self.notify(json!({
+                        "event": "toast",
+                        "text": format!("跳过 {skipped} 个无法读取的文件")
+                    }));
+                }
+                if infos.is_empty() {
+                    self.notify(json!({"event":"toast","text":"未找到可读取的文件"}));
+                } else {
+                    self.notify(json!({"event":"add","assets":infos,"position":position}));
+                }
             }
             Msg::Extracted => self.notify(json!({"event":"toast","text":"附件已另存"})),
             Msg::Saved(path) => {
@@ -1222,7 +1326,22 @@ fn run() -> Result<()> {
         .with_browser_accelerator_keys(false)
         .with_asynchronous_custom_protocol("board".into(), move |_, req, responder| {
             let media = media.clone();
+            let background = req
+                .uri()
+                .query()
+                .is_some_and(|q| q.contains("preview=") || q.contains("still"));
             thread::spawn(move || {
+                if background {
+                    // Thumbnails, previews and PSD stills can decode very large
+                    // images. Keep those protocol workers below the UI thread
+                    // so loading a board never starves window/pointer input.
+                    unsafe {
+                        windows_sys::Win32::System::Threading::SetThreadPriority(
+                            windows_sys::Win32::System::Threading::GetCurrentThread(),
+                            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                        );
+                    }
+                }
                 let response = serve(req, &media).unwrap_or_else(|_| {
                     wry::http::Response::builder()
                         .status(404)
@@ -1275,7 +1394,9 @@ fn run() -> Result<()> {
         dirty: false,
         drag_origin: None,
         overlay: overlay::Overlay::default(),
+        deferred_drops: VecDeque::new(),
         busy: false,
+        loading: false,
     };
     // Windows routes a drag to one target. Tao reports one event per file
     // for drops on the parent, whereas Wry supplies the entire selection.
@@ -1293,6 +1414,9 @@ fn run() -> Result<()> {
                     maximized = current;
                     app.notify(json!({"event":"max","value":current}));
                 }
+                // Windows / tao may drop WS_EX_LAYERED while maximizing,
+                // restoring or minimizing. Put the chosen transparency back.
+                let _ = app.overlay.restore(&app.win);
             }
             Event::WindowEvent {
                 event: WindowEvent::HoveredFile(_),
@@ -1323,6 +1447,7 @@ fn run() -> Result<()> {
                 if let Err(e) = app.handle(Msg::Drop(std::mem::take(&mut dropped), point)) {
                     app.notify(json!({"event":"error","text":e.to_string()}));
                 }
+                app.drain_deferred();
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -1345,6 +1470,7 @@ fn run() -> Result<()> {
                 if let Err(e) = app.handle(msg) {
                     app.notify(json!({"event":"error","text":e.to_string()}))
                 }
+                app.drain_deferred();
             }
             _ => (),
         }

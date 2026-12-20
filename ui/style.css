@@ -798,6 +798,19 @@ input[type="range"] {
   border-radius: 4px;
   pointer-events: none;
 }
+#loading {
+  position: absolute;
+  bottom: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 90%;
+  padding: 5px 11px;
+  background: #101010dd;
+  color: #bbb;
+  border-radius: 4px;
+  font-size: 12px;
+  pointer-events: none;
+}
 #busy {
   display: grid;
   place-items: center;

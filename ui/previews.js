@@ -73,7 +73,7 @@ function needsPreview(i) {
     i.baseH &&
     a &&
     !a.noPreview &&
-    ["png", "jpg", "jpeg", "jfif", "bmp"].includes(a.ext) &&
+    ["png", "jpg", "jpeg", "jfif", "bmp", "psd"].includes(a.ext) &&
     (i.baseW * i.baseH > 12000000 ||
       Math.max(i.baseW, i.baseH) > 6000 ||
       (items.length >= 32 && Math.max(i.baseW, i.baseH) > 256))
@@ -96,7 +96,7 @@ let pendingTiles = [],
   tileRequests = 0,
   tileTimer;
 function prepareTiles(node, i, interactive = false) {
-  if (i.baseW * i.baseH < 16000000) return;
+  if (i.baseW * i.baseH < 16000000 || media.get(i.asset)?.ext === "psd") return;
   const existing = prepared.get(i.asset);
   if (existing) {
     if (interactive && existing.node) existing.score = performance.now();
@@ -239,10 +239,54 @@ function previewHover(event) {
   }
   hoverTimer = setTimeout(() => warm(false), 48);
 }
+let previewsHeld = false,
+  lastPreviewZoom = NaN,
+  previewZoomActiveUntil = 0;
+function beginPreviewZoom() {
+  // Keep applying the world transform during a wheel burst, but let preview
+  // decode/layer work wait until the input pauses.
+  previewZoomActiveUntil = performance.now() + 24;
+}
+function holdPreviews() {
+  previewsHeld = true;
+  clearTimeout(previewTimer);
+  previewTimer = 0;
+  if (previewFrame) {
+    cancelAnimationFrame(previewFrame);
+    previewFrame = 0;
+  }
+}
+function releasePreviews() {
+  if (!previewsHeld) return;
+  previewsHeld = false;
+  // Let the maximized/restored camera frame be painted first, then load HD.
+  requestAnimationFrame(() =>
+    requestAnimationFrame(() => {
+      if (previewNodes.size) schedulePreviews();
+    }),
+  );
+}
 function schedulePreviews() {
+  if (previewsHeld) return;
   clearTimeout(tileTimer);
   clearTimeout(previewTimer);
   if (!previewNodes.size) return;
+  const now = performance.now();
+  const zoomChanged = cam[2] !== lastPreviewZoom;
+  lastPreviewZoom = cam[2];
+  if (now < previewZoomActiveUntil) {
+    previewTimer = setTimeout(
+      () => refreshPreviews(false),
+      Math.max(2, previewZoomActiveUntil - now + 2),
+    );
+    return;
+  }
+  // Panning keeps the same resolution; the timer below refreshes after it
+  // stops. Only zoom changes need the faster pre-paint refresh.
+  if (!zoomChanged) {
+    previewTimer = setTimeout(() => refreshPreviews(false), 42);
+    return;
+  }
   // Throttle work during movement, but never wait for the wheel to stop.
   if (!previewFrame)
     previewFrame = requestAnimationFrame((now) => {
@@ -524,6 +568,7 @@ function refreshPreviews(moving = false) {
     const i = current.get(Number(node.dataset.id)),
       p = node.preview;
     if (!i) continue;
+    if (media.get(i.asset)?.ext === "psd") p.noRegion = true;
     const [x, y] = screen([i.x, i.y]);
     const sin = Math.abs(Math.sin(i.angle)),
       cos = Math.abs(Math.cos(i.angle));
@@ -538,9 +583,20 @@ function refreshPreviews(moving = false) {
       tier = bridgeSize(i);
     // The overview should cost the same for a gigapixel image as for a
     // small photo. Large boards open at screen resolution, not source size.
-    p.floor ??= previewNodes.size >= 32 ? 160 : 512;
+    p.floor ??= Math.min(
+      previewNodes.size >= 32 ? 160 : 512,
+      previewSize(Math.max(160, px * 2)),
+    );
     const predicted = targeted ? Math.max(1024, px * 2.1) : px * (moving ? 0.74 : 1.05);
     p.wanted = visible ? Math.max(p.floor, previewSize(Math.min(predicted, baseSide))) : p.floor;
+    // PSD composites have no tile pyramid; ask for the full 4096 still only
+    // when the screen actually needs more than a 2048 preview.
+    if (
+      visible &&
+      media.get(i.asset)?.ext === "psd" &&
+      Math.min(predicted, baseSide) > 2048
+    )
+      p.wanted = Math.max(p.wanted, 4096);
     if (targeted && tier) p.wanted = Math.max(p.wanted, tier);
     if (targeted && moving) {
       focusedNodes.add(node);

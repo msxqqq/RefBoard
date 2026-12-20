@@ -67,6 +67,15 @@ impl Overlay {
         self.level = level;
         Ok(level)
     }
+    /// Maximizing, restoring and minimizing can make Windows replace the
+    /// extended window style (dropping WS_EX_LAYERED and its alpha). Re-apply
+    /// the last chosen overlay state after every resize so transparency sticks.
+    pub fn restore(&self, win: &Window) -> Result<()> {
+        if self.level >= 100 && !self.pass {
+            return Ok(());
+        }
+        self.apply(win, self.pass, self.level)
+    }
     fn apply(&self, win: &Window, pass: bool, level: i32) -> Result<()> {
         // Only change the two overlay flags of the caller's live application window.
         unsafe {
