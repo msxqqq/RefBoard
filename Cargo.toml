@@ -1,6 +1,6 @@
 [package]
 name = "RefBoard"
-version = "0.1.17"
+version = "0.1.18"
 edition = "2024"
 description = "Windows 参考素材管理软件，在同一张画布上整理图片、视频、GIF、文件、网页链接和文字说明。"
 

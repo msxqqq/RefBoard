@@ -56,14 +56,14 @@ pub fn still(m: &Media) -> Result<(&'static str, Vec<u8>)> {
 /// Small PSD previews for the normal preview pyramid. Decoding a PSD's merged
 /// composite is expensive, so it shares `still`'s semaphore and reads the same
 /// source while producing a much smaller bitmap for overview/loading states.
-pub fn psd_preview(m: &Media, side: usize) -> Result<Vec<u8>> {
+pub fn psd_preview(m: &Media, side: usize, region: Option<[u32; 4]>) -> Result<Vec<u8>> {
     let mut busy = AVAILABLE
         .wait_while(BUSY.lock().unwrap(), |n| *n >= 2)
         .unwrap();
     *busy += 1;
     drop(busy);
     let _slot = Slot;
-    psd_at(m, side)
+    psd_region(m, side, region)
 }
 
 fn first_frame(m: &Media) -> Result<Vec<u8>> {
@@ -305,6 +305,9 @@ fn psd(m: &Media) -> Result<Vec<u8>> {
     psd_at(m, SIDE)
 }
 fn psd_at(m: &Media, side_limit: usize) -> Result<Vec<u8>> {
+    psd_region(m, side_limit, None)
+}
+fn psd_region(m: &Media, side_limit: usize, region: Option<[u32; 4]>) -> Result<Vec<u8>> {
     let mut cursor = Reader(m, 0);
     let head = bytes::<26>(&mut cursor)?;
     if &head[..6] != b"8BPS\0\x01" {
@@ -320,7 +323,22 @@ fn psd_at(m: &Media, side_limit: usize) -> Result<Vec<u8>> {
         3 => 3,
         _ => return Err("不支持的 PSD 颜色模式".into()),
     };
-    let (ow, oh) = dimensions_at(w, h, side_limit)?;
+    if w == 0 || h == 0 || w.max(h) > 65535 {
+        return Err("图像尺寸超出预览范围".into());
+    }
+    let (sx, sy, sw, sh) = if let Some([x, y, rw, rh]) = region {
+        let (x, y, rw, rh) = (x as usize, y as usize, rw as usize, rh as usize);
+        if rw == 0 || rh == 0 || x >= w || y >= h || rw > w - x || rh > h - y {
+            return Err("PSD 预览区域越界".into());
+        }
+        (x, y, rw, rh)
+    } else {
+        (0, 0, w, h)
+    };
+    let side = sw.max(sh);
+    let limit = side.min(side_limit);
+    let ow = ((sw * limit + side / 2) / side).max(1);
+    let oh = ((sh * limit + side / 2) / side).max(1);
     if !(colors..=56).contains(&channels) || !matches!(depth, 8 | 16) {
         return Err("不支持的 PSD 通道".into());
     }
@@ -343,65 +361,128 @@ fn psd_at(m: &Media, side_limit: usize) -> Result<Vec<u8>> {
     if compression > 3 || (compression == 3 && depth != 8) {
         return Err("不支持的 PSD 压缩".into());
     }
-    let mut input = BufReader::with_capacity(256 * 1024, cursor);
-    let mut lengths = vec![];
-    if compression == 1 {
-        lengths.resize(2 * h * channels, 0);
-        input.read_exact(&mut lengths)?;
-    }
-    let mut stream: Box<dyn Read + '_> = if compression >= 2 {
-        Box::new(flate2::read::ZlibDecoder::new(input))
-    } else {
-        Box::new(input)
-    };
+    let data_start = cursor.1;
+    let total_channels = colors + usize::from(alpha);
     let mut bmp = bitmap(ow as u32, oh as u32);
     let step = depth as usize / 8;
     let mut row = vec![0; w * step];
-    let mut packed = vec![];
-    for channel in 0..colors + usize::from(alpha) {
-        for y in 0..h {
-            if compression == 1 {
-                let pos = 2 * (channel * h + y);
-                let len = u16::from_be_bytes(lengths[pos..pos + 2].try_into()?) as usize;
-                packed.resize(len, 0);
-                stream.read_exact(&mut packed)?;
-                unpack(&packed, &mut row)?;
-            } else {
-                stream.read_exact(&mut row)?;
-                if compression == 3 {
-                    for x in 1..row.len() {
-                        row[x] = row[x].wrapping_add(row[x - 1]);
+    let stride = w * step;
+    match compression {
+        0 => {
+            let stride = stride as u64;
+            for channel in 0..total_channels {
+                let channel_start = data_start + channel as u64 * h as u64 * stride;
+                for rel_y in 0..sh {
+                    let dy = rel_y * oh / sh;
+                    if rel_y > 0 && (rel_y - 1) * oh / sh == dy {
+                        continue;
                     }
+                    let mut reader = Reader(m, channel_start + (sy + rel_y) as u64 * stride);
+                    reader.read_exact(&mut row)?;
+                    psd_row(
+                        &mut bmp, &row, channel, colors, ow, oh, sw, sh, sx, rel_y, step,
+                    );
                 }
             }
-            let dy = y * oh / h;
-            if y > 0 && (y - 1) * oh / h == dy {
-                continue;
+        }
+        1 => {
+            let count = h * total_channels;
+            let mut lengths = vec![0u8; 2 * h * channels];
+            Reader(m, data_start).read_exact(&mut lengths)?;
+            let mut offsets = vec![0u64; count + 1];
+            for i in 0..count {
+                offsets[i + 1] =
+                    offsets[i] + u16::from_be_bytes(lengths[2 * i..2 * i + 2].try_into()?) as u64;
             }
-            let start = HEADER + dy * ow * 4;
-            for (x, pixel) in bmp[start..start + 4 * ow].chunks_exact_mut(4).enumerate() {
-                let v = row[(x * w / ow) * step];
-                if channel == 0 {
-                    pixel[3] = 255;
+            let payload_start = data_start + lengths.len() as u64;
+            let mut packed = vec![];
+            for channel in 0..total_channels {
+                for rel_y in 0..sh {
+                    let dy = rel_y * oh / sh;
+                    if rel_y > 0 && (rel_y - 1) * oh / sh == dy {
+                        continue;
+                    }
+                    let idx = channel * h + sy + rel_y;
+                    let len = (offsets[idx + 1] - offsets[idx]) as usize;
+                    packed.resize(len, 0);
+                    Reader(m, payload_start + offsets[idx]).read_exact(&mut packed)?;
+                    unpack(&packed, &mut row)?;
+                    psd_row(
+                        &mut bmp, &row, channel, colors, ow, oh, sw, sh, sx, rel_y, step,
+                    );
                 }
-                if channel == colors {
-                    // Photoshop's merged RGB is composited over white.
-                    pixel[3] = v;
-                    if v > 0 && v < 255 {
-                        for c in &mut pixel[..3] {
-                            *c =
-                                ((u16::from(c.saturating_sub(255 - v)) * 255) / u16::from(v)) as u8;
+            }
+        }
+        _ => {
+            let input = BufReader::with_capacity(256 * 1024, Reader(m, data_start));
+            let mut stream = flate2::read::ZlibDecoder::new(input);
+            for channel in 0..total_channels {
+                for y in 0..h {
+                    stream.read_exact(&mut row)?;
+                    if compression == 3 {
+                        for x in 1..row.len() {
+                            row[x] = row[x].wrapping_add(row[x - 1]);
                         }
                     }
-                } else if colors == 1 {
-                    pixel[..3].fill(v);
-                } else {
-                    pixel[2 - channel] = v;
+                    if y >= sy && y < sy + sh {
+                        psd_row(
+                            &mut bmp,
+                            &row,
+                            channel,
+                            colors,
+                            ow,
+                            oh,
+                            sw,
+                            sh,
+                            sx,
+                            y - sy,
+                            step,
+                        );
+                    }
                 }
             }
         }
     }
     Ok(bmp)
+}
+
+fn psd_row(
+    bmp: &mut [u8],
+    row: &[u8],
+    channel: usize,
+    colors: usize,
+    ow: usize,
+    oh: usize,
+    sw: usize,
+    sh: usize,
+    sx: usize,
+    rel_y: usize,
+    step: usize,
+) {
+    let dy = rel_y * oh / sh;
+    if rel_y > 0 && (rel_y - 1) * oh / sh == dy {
+        return;
+    }
+    let start = HEADER + dy * ow * 4;
+    for (x, pixel) in bmp[start..start + 4 * ow].chunks_exact_mut(4).enumerate() {
+        let v = row[(sx + x * sw / ow) * step];
+        if channel == 0 {
+            pixel[3] = 255;
+        }
+        if channel == colors {
+            // Photoshop's merged RGB is composited over white.
+            pixel[3] = v;
+            if v > 0 && v < 255 {
+                for c in &mut pixel[..3] {
+                    *c = ((u16::from(c.saturating_sub(255 - v)) * 255) / u16::from(v)) as u8;
+                }
+            }
+        } else if colors == 1 {
+            pixel[..3].fill(v);
+        } else {
+            pixel[2 - channel] = v;
+        }
+    }
 }
 
 #[cfg(test)]

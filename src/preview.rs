@@ -28,6 +28,19 @@ const CACHE_LIMIT: u64 = 768 * 1024 * 1024;
 // Unrecognized or unusually long headers follow the normal browser load path.
 pub fn dimensions(path: &Path) -> Option<[u32; 2]> {
     let mut input = std::io::BufReader::new(fs::File::open(path).ok()?.take(256 * 1024));
+    dimensions_reader(&mut input)
+}
+
+/// Read source dimensions for archive/database media as well as loose files.
+pub fn dimensions_media(media: &Media) -> Option<[u32; 2]> {
+    let len = media.info.size.min(256 * 1024) as usize;
+    let mut data = Vec::with_capacity(len);
+    media.copy(0, len as u64, &mut data).ok()?;
+    let mut input: &[u8] = &data;
+    dimensions_reader(&mut input)
+}
+
+fn dimensions_reader(mut input: &mut impl Read) -> Option<[u32; 2]> {
     let mut first = [0; 2];
     input.read_exact(&mut first).ok()?;
     let [w, h] = match first {
@@ -59,6 +72,17 @@ pub fn dimensions(path: &Path) -> Option<[u32; 2]> {
             }
             std::io::copy(&mut (&mut input).take(len as u64), &mut std::io::sink()).ok()?;
         },
+        [b'8', b'B'] => {
+            let mut head = [0; 24];
+            input.read_exact(&mut head).ok()?;
+            if &head[..4] != b"PS\0\x01" {
+                return None;
+            }
+            [
+                u32::from_be_bytes(head[16..20].try_into().ok()?),
+                u32::from_be_bytes(head[12..16].try_into().ok()?),
+            ]
+        }
         _ => return None,
     };
     (w > 0 && h > 0 && w.max(h) <= 1000000).then_some([w, h])
@@ -182,14 +206,22 @@ pub fn render(media: &Media, spec: &str) -> Result<Vec<u8>> {
         return Ok(bytes);
     }
     if media.info.ext == "psd" {
-        let side = match spec {
-            "160" => 160,
-            "512" => 512,
-            "1024" => 1024,
-            "2048" => 2048,
-            _ => return Err("无效 PSD 预览尺寸".into()),
+        let mut values = spec.split(',').map(str::parse::<u32>);
+        let side = values.next().ok_or("缺少缩略图尺寸")??;
+        if !matches!(side, SMALL | 512 | 1024 | 2048 | 4096) {
+            return Err("无效 PSD 预览尺寸".into());
+        }
+        let region = if let Some(x) = values.next() {
+            let mut next = || values.next().ok_or("无效预览区域");
+            let rect = [x?, next()??, next()??, next()??];
+            if values.next().is_some() {
+                return Err("无效预览区域".into());
+            }
+            Some(rect)
+        } else {
+            None
         };
-        return formats::psd_preview(media, side);
+        return formats::psd_preview(media, side as usize, region);
     }
     decode(media, spec)
 }
@@ -324,6 +356,71 @@ fn decode(media: &Media, spec: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn scale_large(
+    factory: &IWICImagingFactory,
+    source: &IWICBitmapSource,
+    w: usize,
+    h: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    unsafe {
+        let convert = factory.CreateFormatConverter()?;
+        convert.Initialize(
+            source,
+            &GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.,
+            WICBitmapPaletteTypeCustom,
+        )?;
+        let mut out = bitmap(width, height);
+        if width as usize == w && height as usize == h {
+            convert.CopyPixels(null(), width * 4, &mut out[HEADER..])?;
+            return Ok(out);
+        }
+        let ow = width as usize;
+        let oh = height as usize;
+        let row_bytes = w.checked_mul(4).ok_or("图像尺寸错误")?;
+        let stride = u32::try_from(row_bytes)?;
+        for y in 0..oh {
+            let top = y * h / oh;
+            let bottom = (y + 1) * h / oh;
+            let rows = (bottom - top).max(1).min(h - top);
+            let area = WICRect {
+                X: 0,
+                Y: top as i32,
+                Width: w as i32,
+                Height: rows as i32,
+            };
+            let mut strip = vec![0u8; rows * row_bytes];
+            convert.CopyPixels(&area, stride, &mut strip)?;
+            for x in 0..ow {
+                let left = x * w / ow;
+                let right = (x + 1) * w / ow;
+                let mut sum = [0u64; 4];
+                let mut count = 0u64;
+                for row in strip.chunks_exact(row_bytes) {
+                    for pixel in row[left * 4..right * 4].chunks_exact(4) {
+                        let alpha = u64::from(pixel[3]);
+                        for c in 0..3 {
+                            sum[c] += u64::from(pixel[c]) * alpha;
+                        }
+                        sum[3] += alpha;
+                        count += 1;
+                    }
+                }
+                let dst = HEADER + (y * ow + x) * 4;
+                for c in 0..3 {
+                    out[dst + c] = ((sum[c] + sum[3] / 2) / sum[3].max(1)) as u8;
+                }
+                out[dst + 3] = ((sum[3] + count / 2) / count.max(1)) as u8;
+            }
+        }
+        Ok(out)
+    }
+}
+
 fn overview(bmp: &[u8], target: u32) -> Vec<u8> {
     let w = u32::from_le_bytes(bmp[18..22].try_into().unwrap());
     let h = u32::from_le_bytes(bmp[22..26].try_into().unwrap()).wrapping_neg();
@@ -425,19 +522,32 @@ fn scale(data: &[u8], side: u32, region: Option<[u32; 4]>) -> Result<Vec<u8>> {
         let width = ((w as f64 * factor).round() as u32).max(1);
         let height = ((h as f64 * factor).round() as u32).max(1);
         let scaler = factory.CreateBitmapScaler()?;
-        scaler.Initialize(source, width, height, WICBitmapInterpolationModeLinear)?;
-        let convert = factory.CreateFormatConverter()?;
-        convert.Initialize(
-            &scaler,
-            &GUID_WICPixelFormat32bppBGRA,
-            WICBitmapDitherTypeNone,
-            None,
-            0.,
-            WICBitmapPaletteTypeCustom,
-        )?;
-        let mut bmp = bitmap(width, height);
-        convert.CopyPixels(null(), width * 4, &mut bmp[HEADER..])?;
-        Ok(bmp)
+        if scaler
+            .Initialize(source, width, height, WICBitmapInterpolationModeLinear)
+            .is_err()
+        {
+            // WIC's scaler rejects some very large PNG/JPEG frames even when
+            // region crops decode fine. Fall back to streaming area samples.
+            return scale_large(&factory, source, w as usize, h as usize, width, height);
+        }
+        let scaled = (|| -> Result<Vec<u8>> {
+            let convert = factory.CreateFormatConverter()?;
+            convert.Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.,
+                WICBitmapPaletteTypeCustom,
+            )?;
+            let mut bmp = bitmap(width, height);
+            convert.CopyPixels(null(), width * 4, &mut bmp[HEADER..])?;
+            Ok(bmp)
+        })();
+        if let Ok(bmp) = scaled {
+            return Ok(bmp);
+        }
+        scale_large(&factory, source, w as usize, h as usize, width, height)
     }
 }
 
@@ -518,6 +628,42 @@ mod tests {
         let mut original = Vec::new();
         media.copy(0, media.info.size, &mut original)?;
         assert_eq!(original, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn psd_preview_accepts_every_ladder_tier_including_4096() -> Result<()> {
+        let mut data = b"8BPS\0\x01".to_vec();
+        data.extend_from_slice(&[0; 6]);
+        data.extend_from_slice(&[0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 8, 0, 3]);
+        for block in [b"color".as_slice(), b"resources", b"layer data"] {
+            data.extend_from_slice(&(block.len() as u32).to_be_bytes());
+            data.extend_from_slice(block);
+        }
+        data.extend_from_slice(&[0, 1, 0, 3, 0, 2, 0, 3, 1, 250, 11, 255, 22, 1, 33, 44]);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("probe.psd");
+        fs::write(&path, &data)?;
+        assert_eq!(dimensions(&path), Some([2, 1]));
+        let media = Media {
+            info: crate::media::Info {
+                id: 1,
+                name: "test.psd".into(),
+                ext: "psd".into(),
+                size: data.len() as u64,
+            },
+            source: Source::Bytes(data.into()),
+        };
+        for spec in ["160", "512", "1024", "2048", "4096"] {
+            let bmp = render(&media, spec)?;
+            assert_eq!(&bmp[..2], b"BM");
+        }
+        let whole = render(&media, "512,0,0,2,1")?;
+        assert_eq!(&whole[HEADER..], &[33, 22, 250, 255, 44, 22, 11, 255]);
+        let crop = render(&media, "512,1,0,1,1")?;
+        assert_eq!(&crop[HEADER..], &[44, 22, 11, 255]);
+        assert!(render(&media, "512,2,0,1,1").is_err());
+        assert!(render(&media, "4095").is_err());
         Ok(())
     }
 }

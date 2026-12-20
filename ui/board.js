@@ -3790,7 +3790,18 @@ window.receive = (msg) => {
     }
     case "loaded":
       reset();
-      msg.assets.forEach((a) => media.set(a.id, a));
+      msg.assets.forEach((a) => {
+        media.set(a.id, a);
+        if (Array.isArray(a.dimensions) && a.dimensions.length === 2) {
+          // Older PSD imports recorded the 4096 preview size as their base
+          // dimensions. Restore source coordinates so zoom regions line up.
+          for (const i of msg.items)
+            if (i.asset === a.id) {
+              i.baseW = a.dimensions[0];
+              i.baseH = a.dimensions[1];
+            }
+        }
+      });
       items = framesFirst(msg.items);
       stackOrder = Array.isArray(msg.layerOrder) ? msg.layerOrder : [];
       if (msg.pur) preparePurNotes(items);

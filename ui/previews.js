@@ -300,55 +300,48 @@ function schedulePreviews() {
 function previewSize(px) {
   return px <= 160 ? 160 : px <= 512 ? 512 : px <= 1024 ? 1024 : 2048;
 }
+function sourceBounds(i) {
+  const corners = [
+    [0, 0],
+    [innerWidth, 0],
+    [0, innerHeight],
+    [innerWidth, innerHeight],
+  ].map((point) => localPoint(i, ...toWorld(point)));
+  const xs = corners.map((point) => point[0] * i.baseW),
+    ys = corners.map((point) => point[1] * i.baseH);
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
 function regionUnderPointer(i, anchor, p, step = 0) {
-  // Reserve a source-resolution window around the zoom anchor. At 1:1 the
-  // anchor stays at the same screen position, even if it is near an edge.
-  const [u, v] = localPoint(i, ...toWorld(anchor));
-  const ratio = devicePixelRatio * (step || 1);
-  const s = Math.sin(i.angle),
-    c = Math.cos(i.angle);
-  const dx = (innerWidth / 2 - anchor[0]) * ratio,
-    dy = (innerHeight / 2 - anchor[1]) * ratio;
-  const cx = u * i.baseW + (dx * c + dy * s) * (i.flipX ? -1 : 1);
-  const cy = v * i.baseH + (dy * c - dx * s) * (i.flipY ? -1 : 1);
-  const width = (Math.abs(c) * innerWidth + Math.abs(s) * innerHeight) * ratio;
-  const height = (Math.abs(c) * innerHeight + Math.abs(s) * innerWidth) * ratio;
+  // Always derive the window from the actual viewport footprint. Using the
+  // screen size as a source size breaks as soon as the card is resized: a
+  // tiny card needs many more source pixels to fill the viewport.
+  const [left, top, right, bottom] = sourceBounds(i);
+  const vw = right - left,
+    vh = bottom - top;
+  if (!(vw > 0 && vh > 0)) return "";
   if (step) {
     // Fetch the same source window throughout a wheel burst. Align the
     // origin with the pyramid grid so no level shifts by a fraction of a texel.
     const span = (dim, limit) =>
-      Math.min(limit, step * clamp(Math.ceil((dim / step) * (step === 1 ? 1.32 : 1.6)), 512, 2048));
-    const w = span(width, i.baseW),
-      h = span(height, i.baseH);
+      Math.min(limit, Math.ceil((dim * 1.25) / step) * step);
+    const w = span(vw, i.baseW),
+      h = span(vh, i.baseH);
+    if (vw > w || vh > h || Math.max(w, h) > 4096 * step) return "";
+    const cx = (left + right) / 2,
+      cy = (top + bottom) / 2;
     const start = (center, n, limit) =>
       Math.floor(clamp(center - n / 2, 0, limit - n) / step) * step;
     const x = start(cx, w, i.baseW),
       y = start(cy, h, i.baseH);
     return [Math.max(w, h) / step, x, y, w, h].join(",");
   }
-  // A fractional pointer coordinate on the overview can move the native
-  // anchor by hundreds of pixels. Reuse the margin around a previous crop.
-  for (const entry of recentImages.values()) {
-    if (
-      entry.p === p &&
-      typeof entry.key === "string" &&
-      coversRegion(
-        entry.key,
-        i,
-        Math.max(0, cx - width / 2),
-        Math.max(0, cy - height / 2),
-        Math.min(i.baseW, cx + width / 2),
-        Math.min(i.baseH, cy + height / 2),
-        1,
-      )
-    )
-      return entry.key;
-  }
-  const side = Math.max(width, height) * 1.45 <= 2048 ? 2048 : 4096;
-  const w = Math.min(i.baseW, side, Math.ceil(width * 1.45));
-  const h = Math.min(i.baseH, side, Math.ceil(height * 1.45));
-  const x = clamp(Math.round(cx - w / 2), 0, i.baseW - w);
-  const y = clamp(Math.round(cy - h / 2), 0, i.baseH - h);
+  const x = Math.max(0, Math.floor(left - vw * 0.25)),
+    y = Math.max(0, Math.floor(top - vh * 0.25));
+  const w = Math.min(i.baseW, Math.ceil(right + vw * 0.25)) - x,
+    h = Math.min(i.baseH, Math.ceil(bottom + vh * 0.25)) - y;
+  const scale = Math.max(i.w / i.baseW, i.h / i.baseH) * cam[2] * devicePixelRatio;
+  const pixels = Math.max(w, h) * scale;
+  const side = pixels > 2048 ? 4096 : previewSize(Math.max(160, pixels));
   return [side, x, y, w, h].join(",");
 }
 // Load an intermediate and a native window in parallel with the whole-image
@@ -366,6 +359,7 @@ function primeTiles(node, i, anchor) {
   const focus = (p.focus = { u, v, keys: [] });
   for (const step of steps) {
     const key = regionUnderPointer(i, anchor, p, step);
+    if (!key) continue;
     const [, x, y, w, h] = key.split(",").map(Number);
     focus.keys.push(key);
     if (
@@ -402,30 +396,29 @@ function primeTiles(node, i, anchor) {
 function useFocusedTile(p, i) {
   if (!p.focus || !p.image) return;
   const scale = Math.max(i.w / i.baseW, i.h / i.baseH) * cam[2] * devicePixelRatio;
-  // Keep the wider crops under the narrower ones. Moving the lens must
-  // never throw away the sharper pixels already visible around its edges.
-  const keys = p.focus.keys
-    .filter((key) => {
-      const [side, , , w, h] = key.split(",").map(Number);
-      const d = side / Math.max(w, h);
-      return scale >= d * 0.32 && scale * Math.max(i.baseW, i.baseH) > p.level * 0.85;
-    })
-    .sort((a, b) => density(a) - density(b));
-  for (const key of keys) {
-    if (key === p.regionKey || p.outer?.some((layer) => layer.key === key)) continue;
-    const image = takeRecent(p, key);
-    if (!image) continue;
-    const layers = currentLayers(p);
-    layers.push({ key, image });
-    layers.sort((a, b) => density(a.key) - density(b.key));
-    if (!layers.every((layer, j) => !j || containsCrop(layers[j - 1].key, layer.key))) {
-      if (p.regionKey && density(key) < density(p.regionKey)) {
-        remember(p, key, image);
-        continue;
-      }
-      showRegion(p, i, image, key);
-    } else compose(p, i, layers);
+  const [left, top, right, bottom] = sourceBounds(i);
+  // One focused window is enough now that every key covers the real viewport.
+  // Stacking clipped nested windows left antialias seams at their borders when
+  // zooming back out through a shrunken card.
+  let bestKey = null,
+    bestDensity = -1;
+  if (p.regionKey && coversRegion(p.regionKey, i, left, top, right, bottom)) {
+    bestKey = p.regionKey;
+    bestDensity = density(bestKey);
   }
+  for (const key of [...p.focus.keys].sort((a, b) => density(b) - density(a))) {
+    const d = density(key);
+    if (d <= bestDensity + 1e-6 || key === p.regionKey) continue;
+    if (!(scale >= d * 0.32 && scale * Math.max(i.baseW, i.baseH) > p.level * 0.85)) continue;
+    if (!coversRegion(key, i, left, top, right, bottom)) continue;
+    if (!recentImages.has(p.id + ":" + key)) continue;
+    bestKey = key;
+    bestDensity = d;
+    break;
+  }
+  if (!bestKey || (bestKey === p.regionKey && !p.outer?.length)) return;
+  const image = bestKey === p.regionKey ? p.region : takeRecent(p, bestKey);
+  if (image) showRegion(p, i, image, bestKey);
 }
 function density(key) {
   const [side, , , w, h] = key.split(",").map(Number);
@@ -568,7 +561,6 @@ function refreshPreviews(moving = false) {
     const i = current.get(Number(node.dataset.id)),
       p = node.preview;
     if (!i) continue;
-    if (media.get(i.asset)?.ext === "psd") p.noRegion = true;
     const [x, y] = screen([i.x, i.y]);
     const sin = Math.abs(Math.sin(i.angle)),
       cos = Math.abs(Math.cos(i.angle));
@@ -589,22 +581,15 @@ function refreshPreviews(moving = false) {
     );
     const predicted = targeted ? Math.max(1024, px * 2.1) : px * (moving ? 0.74 : 1.05);
     p.wanted = visible ? Math.max(p.floor, previewSize(Math.min(predicted, baseSide))) : p.floor;
-    // PSD composites have no tile pyramid; ask for the full 4096 still only
-    // when the screen actually needs more than a 2048 preview.
-    if (
-      visible &&
-      media.get(i.asset)?.ext === "psd" &&
-      Math.min(predicted, baseSide) > 2048
-    )
-      p.wanted = Math.max(p.wanted, 4096);
     if (targeted && tier) p.wanted = Math.max(p.wanted, tier);
     if (targeted && moving) {
-      focusedNodes.add(node);
       primeTiles(node, i, anchor);
-      useFocusedTile(p, i);
     }
     if (!visible || (!moving && !targeted)) p.focus = null;
-    p.detail = visible && !p.noRegion ? detailRegion(i, px, p, moving) : null;
+    // During an active wheel gesture keep exactly one unclipped preview on
+    // screen. Focus tiles stay preloaded in the background and are used when
+    // the latest detail/region is chosen after the gesture settles.
+    p.detail = visible && !moving && !p.noRegion ? detailRegion(i, px, p, false) : null;
     // Avoid decoding intermediate viewports that fly by during a wheel burst.
     p.predicted =
       !prepared.get(i.asset)?.ready &&
@@ -619,15 +604,15 @@ function refreshPreviews(moving = false) {
         : null;
     if (visible && px > 2048 && baseSide > 2048 && !p.noRegion)
       p.wanted = Math.max(p.level, tier || 1024);
+    if (!p.detail && p.region) removeRegion(p);
     if (!moving && p.region) {
-      if (!p.detail) removeRegion(p);
-      else if (p.regionKey === p.detail && p.outer.length) {
+      if (p.regionKey === p.detail && p.outer.length) {
         const { region, regionKey } = p;
         removeRegion(p);
         compose(p, i, [{ image: takeRecent(p, regionKey) || region, key: regionKey }]);
       }
-      p.focus = null;
     }
+    if (!moving) p.focus = null;
     if (p.small && p.level > p.floor && (p.wanted === p.floor || p.level > p.wanted * 2))
       showLevel(p, p.small, p.floor);
     // Long reads are already running in the native pool. Leave the WebView

@@ -104,9 +104,10 @@ impl Media {
         {
             value["still"] = true.into();
         }
-        if let Source::File(path, 0) = &self.source
-            && matches!(self.info.ext.as_str(), "png" | "jpg" | "jpeg" | "jfif")
-            && let Some(dims) = crate::preview::dimensions(path)
+        if matches!(
+            self.info.ext.as_str(),
+            "png" | "jpg" | "jpeg" | "jfif" | "psd"
+        ) && let Some(dims) = crate::preview::dimensions_media(self)
         {
             value["dimensions"] = serde_json::json!(dims);
         }
