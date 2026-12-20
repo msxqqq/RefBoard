@@ -1,4 +1,4 @@
-# RefBoard 性能优化与修复报告（v0.1.19）
+# RefBoard 性能优化与修复报告（v0.1.20）
 
 本次优化针对“同一画板内同时播放大量高清 GIF 与视频”时的卡顿、CPU/GPU 高占用和内存暴涨问题（基线 v0.1.11，随 v0.1.16 发布）。结论先说：在 6 核 i5-8400 + GTX 1060 3GB 上，30 个 1920×1080 / 24fps GIF 同时播放从 **2.7 fps 提升到 60 fps**，工作集从 **约 15.6 GB 降到约 0.47 GB**，GPU 从 **90% 降到约 26%**，CPU 从 **32.7% 降到约 12.7%**；30 GIF + 24 个 1080p H.264 视频混播从 **1.7 fps、视频丢帧 40%** 恢复到 **30 fps 视频正常播放、界面交互 59.4 fps、视频丢帧 1.5%**。完整原始报告与复现脚本保存在 `D:\UGit\RefBoard-bench`。
 
@@ -7,6 +7,8 @@ v0.1.17 在第 14–22 条继续处理大画板批量打开/导入、高清图�
 v0.1.18 继续修复第 23–28 条：PSD 放大不再受 4096 全图限制，宽高几万像素的 PSD/PNG/JPG 按视口区域显示源分辨率细节；修正旧场景 PSD 基准尺寸导致的放大跳位、缩小卡片时聚焦区域不覆盖视口的问题，并取消缩放手势中的区域覆盖层，消除残影切边。
 
 v0.1.19 继续处理第 29–33 条：多视频场景改为单个后台视频转码（CPU 解码 + Media Foundation 硬件编码，避免抢占 GPU 解码器），播放与代理播放继续使用 GPU 硬解；修复拉远后视频卡在高清不降档、暂停片尾无法换档，以及拉近后 1–2 秒才切高清的问题；`.rboard` 现在可随文件内嵌 GIF/视频低清代理缓存，换机或清缓存后无需重新转码。
+
+v0.1.20 修复第 34 条：新建空画布、关闭或切换场景及退出时，会取消旧场景排队中的视频代理任务并终止正在运行的 FFmpeg 转码进程，不再出现关闭文件后空窗口仍占用大量 CPU/GPU 的问题。
 
 ## 0. 本次反馈修复（2026-12-19 上午）
 
@@ -176,6 +178,15 @@ v0.1.19 继续处理第 29–33 条：多视频场景改为单个后台视频转
      3) 缺失中间代理时允许更早回退原文件：`VIDEO_ORIGINAL_FALLBACK_MIN_NEED` 800→640（仅对可见非选中卡、仍受最多3个 fallback 限制），需高清但目标代理档未缓存时不用一直停在640等FFmpeg。
      4) 诊断字段：成功 log 增加 `metadataMs/fastWaitMs/recovered`。
    - **验证（真实 场景2.rboard，最新exe，CDP）**：① 3个 recent-stash 卡（例如 item16 / item1）：从640代理拉近到4K原文件，采样总历时 **23ms / 11ms**，handoff 日志 `duration:4ms / 2ms, metadataMs:1/0, fastWaitMs:4/2, recovered:true`。② 被LRU淘汰但有metadata预载的 item2（meta readyState4）：暂停下拉近总历时 **267ms**，日志 `duration:256ms, metadataMs:1, fastWaitMs:256, recovered:true`。③ 播放中的 item3：`playing` 经640代理拉近到4K原文件，日志 `duration:257ms, metadataMs:1, fastWaitMs:257, recovered:true`，切换后仍在播放（连续播放位置连续；fast path 不再等帧对齐）。④ 同一次总览→拉近脚本中，3个 stash + 11个 metadata 预载生效；不再出现原来的1346–1380ms冷metadata+对齐等待。内存观察（含16视频+代理/预载）gpu-process约1.4GB、renderer约0.8GB，与3个暂停原画保留前同一量级；仅3个原画保留解码缓冲，其余只读 metadata。`node --check ui/board.js`通过；本次只改前端，`cargo test --release --locked` **62 passed / 0 failed / 5 ignored**，`cargo build --release --locked`成功。
+34. **空窗口也占大量 CPU/GPU：关闭场景未取消旧的后台视频转码（2026-12-20）**：
+   - **复现**：用户桌面 RefBoard 进程命令行是 `场景2.rboard` 启动，但窗口标题已是无文件 `RefBoard`（关掉场景回到空画布），仍有一个 `ffmpeg.exe`（23:44:39启动，CPU已累计59s）在跑 h264_mf 硬件编码/CPU解码代理；空窗口因此继续占 CPU/GPU。单独启动最新空实例（不带文件）测10s后：RefBoard+WebView2 进程树 **0.019 CPU秒/秒**，GPU 计数器无该进程树占用；所以不是空页面本身常驻高占用，而是前一个场景遗留转码。
+   - **根因**：视频代理由 WebView 对 `/media/<id>?vproxy=<w>` 的 HTTP 请求触发；JS 侧关闭场景/切文件时只 abort `fetch`、清 nodes/store，但 Rust 侧已经在自定义协议线程里进入 `render_video`→`single_flight`→`generate_video` 的请求（及其余排队请求）仍持有 Media clone，继续等待视频槽并逐个跑 FFmpeg。`new` 命令只 `store.clear()`、`preview::clear/reset_tiles`，没有取消；`generate_video` 复制内嵌源到临时文件后排队，故关掉文件仍会让一个 worker 长时间转码；新场景加载/退出也有同样风险。
+   - **修复（`src/proxy.rs` + `src/main.rs`）**：
+     1) 新增 `GENERATION_EPOCH: AtomicU64`、`generation_token()`、`generation_cancelled(token)`；`render_video` 在开始生成前捕获 token并传入 `generate_video`；`generate_video` 在复制源后、获取视频槽后、运行前检查取消；`run_video_ffmpeg` 每轮硬/软编码尝试前和子进程退出后检查取消，取消则不再走软件重试、直接返回“视频代理生成已取消”。
+     2) `acquire_video_slot(token)` 改为100ms超时轮询 Condvar，等待时检查 epoch；取消会令所有排队的旧请求返回 None并退出，不再开始下一个 FFmpeg。
+     3) `ACTIVE_VIDEO_CHILDREN: Mutex<Vec<u32>>` 记录已spawn的FFmpeg PID；`cancel_background_generations()` 递增 epoch、对活动子进程 `OpenProcess(PROCESS_TERMINATE)+TerminateProcess+CloseHandle`，`VIDEO_SLOT_READY.notify_all()` 唤醒等待者；Drop/退出后移除PID。正在复制的临时文件由 NamedTempFile 自动清理，缓存不写半成品。
+     4) `main.rs` 在输入命令 `"new"`、`Msg::Loaded` 替换 store 前、`WindowEvent::CloseRequested` 且直接退出分支、`Msg::Exit` 分支都调用 `proxy::cancel_background_generations()`。新场景后续请求使用新 epoch，正常生成。
+   - **验证（真实 App，最新目标构建）**：① 空窗口新实例：tree CPU≈0.019 CPU秒/秒，GPU无我们的进程占用。② 打开 场景2.rboard→设相机回总览触发旧视频代理任务（`ffmpeg_count=1`，CPU累计9.2s）→在页面调用 `send('new')`（等同新建/关闭场景）→2s后 `ffmpeg_count=0`；随后4s测得 RefBoard+WebView2 进程树 **0.000 CPU秒/秒**，窗口标题`RefBoard`、页面主体已清空，CPU/GPU回到空闲。③ `cargo fmt --check`通过；`cargo test --release --locked` **62 passed / 0 failed / 5 ignored**；`cargo build --release --locked`成功。说明：本轮取消针对视频转码/代理队列（用户报告的4K视频场景）；GIF 代理生成仍按原逻辑，普通图片缩略图/高清分块清理沿用 preview::clear/reset_tiles。
 
 ## 1. 测试环境与压力语料
 

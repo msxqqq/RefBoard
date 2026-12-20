@@ -20,14 +20,19 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Condvar, Mutex, OnceLock, Weak},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALGORITHM, BCryptCloseAlgorithmProvider,
     BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
     BCryptOpenAlgorithmProvider,
 };
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 
 const PROFILE: &str = "360";
 const PROFILE_WIDTH: u32 = 360;
@@ -723,16 +728,52 @@ impl Drop for Slot {
 const MAX_VIDEO_GENERATORS: usize = 1;
 static VIDEO_SLOTS: Mutex<usize> = Mutex::new(0);
 static VIDEO_SLOT_READY: Condvar = Condvar::new();
+static GENERATION_EPOCH: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_VIDEO_CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 struct VideoSlot;
 
-fn acquire_video_slot() -> VideoSlot {
-    let mut active = VIDEO_SLOTS.lock().unwrap();
-    while *active >= MAX_VIDEO_GENERATORS {
-        active = VIDEO_SLOT_READY.wait(active).unwrap();
+fn generation_token() -> u64 {
+    GENERATION_EPOCH.load(Ordering::SeqCst)
+}
+
+fn generation_cancelled(token: u64) -> bool {
+    GENERATION_EPOCH.load(Ordering::SeqCst) != token
+}
+
+/// Scene switches/new-document commands call this to stop proxy work belonging
+/// to the old media. Without it, queued HTTP requests keep spawning FFmpeg
+/// after the board is already blank and consume CPU/GPU while the app is idle.
+pub fn cancel_background_generations() {
+    GENERATION_EPOCH.fetch_add(1, Ordering::SeqCst);
+    let pids = ACTIVE_VIDEO_CHILDREN.lock().unwrap().clone();
+    for pid in pids {
+        unsafe {
+            let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !process.is_null() {
+                TerminateProcess(process, 1);
+                CloseHandle(process);
+            }
+        }
     }
-    *active += 1;
-    VideoSlot
+    VIDEO_SLOT_READY.notify_all();
+}
+
+fn acquire_video_slot(token: u64) -> Option<VideoSlot> {
+    let mut active = VIDEO_SLOTS.lock().unwrap();
+    loop {
+        if generation_cancelled(token) {
+            return None;
+        }
+        if *active < MAX_VIDEO_GENERATORS {
+            *active += 1;
+            return Some(VideoSlot);
+        }
+        let (next, _) = VIDEO_SLOT_READY
+            .wait_timeout(active, Duration::from_millis(100))
+            .unwrap();
+        active = next;
+    }
 }
 
 impl Drop for VideoSlot {
@@ -1154,13 +1195,16 @@ fn video_ffmpeg_command(
     Ok(command)
 }
 
-fn run_video_ffmpeg(input: &Path, output: &Path, width: u32) -> Result<()> {
+fn run_video_ffmpeg(input: &Path, output: &Path, width: u32, token: u64) -> Result<()> {
     // Background proxy transcodes deliberately decode with FFmpeg's CPU
     // decoder. A 4K60 HEVC hardware decode alone can saturate the GPU's fixed
     // function decoder and starve canvas pan/zoom and video playback; the
     // CPU cost is bounded to one below-normal worker instead. Encoding still
     // uses the GPU hardware MFT when available.
     for hardware_encode in [true, false] {
+        if generation_cancelled(token) {
+            return Err("视频代理生成已取消".into());
+        }
         let mut log = tempfile::tempfile()?;
         let log_child = log.try_clone()?;
         let mut command = video_ffmpeg_command(input, output, width, hardware_encode)?;
@@ -1169,7 +1213,17 @@ fn run_video_ffmpeg(input: &Path, output: &Path, width: u32) -> Result<()> {
             Ok(child) => child,
             Err(error) => return Err(format!("无法启动 FFmpeg：{error}").into()),
         };
-        let status = wait_timeout_labeled(&mut child, VIDEO_TIMEOUT, "视频代理")?;
+        let pid = child.id();
+        ACTIVE_VIDEO_CHILDREN.lock().unwrap().push(pid);
+        let waited = wait_timeout_labeled(&mut child, VIDEO_TIMEOUT, "视频代理");
+        ACTIVE_VIDEO_CHILDREN
+            .lock()
+            .unwrap()
+            .retain(|&other| other != pid);
+        let status = waited?;
+        if generation_cancelled(token) {
+            return Err("视频代理生成已取消".into());
+        }
         if status.success() {
             return Ok(());
         }
@@ -1197,7 +1251,13 @@ fn is_mp4(bytes: &[u8]) -> bool {
     bytes.len() > 32 && &bytes[4..8] == b"ftyp"
 }
 
-fn generate_video(item: &Media, dir: &Path, cache_path: &Path, width: u32) -> Result<()> {
+fn generate_video(
+    item: &Media,
+    dir: &Path,
+    cache_path: &Path,
+    width: u32,
+    token: u64,
+) -> Result<()> {
     fs::create_dir_all(dir)?;
     let mut temporary;
     let input = match &item.source {
@@ -1209,6 +1269,9 @@ fn generate_video(item: &Media, dir: &Path, cache_path: &Path, width: u32) -> Re
                 .tempfile()?;
             item.copy(0, item.info.size, &mut temporary)?;
             temporary.flush()?;
+            if generation_cancelled(token) {
+                return Err("视频代理生成已取消".into());
+            }
             temporary.path()
         }
     };
@@ -1217,9 +1280,17 @@ fn generate_video(item: &Media, dir: &Path, cache_path: &Path, width: u32) -> Re
         .suffix(".mp4")
         .tempfile_in(dir)?;
     {
-        let _video_slot = acquire_video_slot();
+        let Some(_video_slot) = acquire_video_slot(token) else {
+            return Err("视频代理生成已取消".into());
+        };
+        if generation_cancelled(token) {
+            return Err("视频代理生成已取消".into());
+        }
         let _slot = acquire_slot();
-        run_video_ffmpeg(input, output.path(), width)?;
+        if generation_cancelled(token) {
+            return Err("视频代理生成已取消".into());
+        }
+        run_video_ffmpeg(input, output.path(), width, token)?;
     }
     let bytes = fs::read(output.path())?;
     if !is_mp4(&bytes) {
@@ -1244,7 +1315,10 @@ pub fn render_video(item: &Media, spec: &str) -> Result<Vec<u8>> {
     if let Some(bytes) = read_cache(&cache) {
         return Ok(bytes);
     }
-    single_flight(&key, &cache, || generate_video(item, &dir, &cache, width))?;
+    let token = generation_token();
+    single_flight(&key, &cache, || {
+        generate_video(item, &dir, &cache, width, token)
+    })?;
     read_cache(&cache).ok_or_else(|| "视频代理缓存不可用".into())
 }
 

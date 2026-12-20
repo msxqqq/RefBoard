@@ -544,6 +544,7 @@ impl App {
                 self.current = None;
                 self.dirty = false;
                 self.title();
+                crate::proxy::cancel_background_generations();
                 self.store.lock().unwrap().clear();
                 preview::clear();
                 preview::reset_tiles();
@@ -782,6 +783,7 @@ impl App {
             Msg::Loaded(path, data) => {
                 embed::stop_all();
                 direct::detach_all();
+                crate::proxy::cancel_background_generations();
                 let pur = extension(&path) == "pur";
                 self.current = if pur { None } else { Some(path.clone()) };
                 if !pur {
@@ -1457,12 +1459,14 @@ fn run() -> Result<()> {
                     if app.dirty {
                         app.notify(json!({"event":"request","action":"exit"}))
                     } else {
+                        crate::proxy::cancel_background_generations();
                         direct::detach_all();
                         *control = ControlFlow::Exit
                     }
                 }
             }
             Event::UserEvent(Msg::Exit) => {
+                crate::proxy::cancel_background_generations();
                 direct::detach_all();
                 *control = ControlFlow::Exit
             }
