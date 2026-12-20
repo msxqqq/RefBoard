@@ -39,6 +39,20 @@ pub struct Scene {
 struct Header {
     scene: Scene,
     assets: Vec<Info>,
+    /// Generated GIF/video proxy tiers travel with the archive so a moved or
+    /// freshly installed board does not have to transcode them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    proxies: Vec<EmbeddedProxy>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct EmbeddedProxy {
+    kind: String,
+    hash: String,
+    width: u32,
+    size: u64,
+    /// Byte offset relative to the payload start (directly after the header).
+    offset: u64,
 }
 pub struct Loaded {
     pub scene: Scene,
@@ -65,9 +79,30 @@ pub fn save(path: &Path, scene: Scene, store: &Store) -> Result<()> {
             .map(|i| map.get(&i.asset).cloned().ok_or("找不到素材"))
             .collect::<std::result::Result<Vec<_>, _>>()?
     };
+    let proxy_files = crate::proxy::portable_files(&media);
+    let mut proxies = Vec::with_capacity(proxy_files.len());
+    let mut proxy_offset = media
+        .iter()
+        .try_fold(0u64, |total, item| total.checked_add(item.info.size))
+        .ok_or("素材目录损坏")?;
+    for proxy in &proxy_files {
+        let Some(end) = proxy_offset.checked_add(proxy.size) else {
+            break;
+        };
+        proxies.push(EmbeddedProxy {
+            kind: proxy.kind.to_owned(),
+            hash: proxy.hash.clone(),
+            width: proxy.width,
+            size: proxy.size,
+            offset: proxy_offset,
+        });
+        proxy_offset = end;
+    }
+    let proxy_count = proxies.len();
     let header = serde_json::to_vec(&Header {
         scene,
         assets: media.iter().map(|m| m.info.clone()).collect(),
+        proxies,
     })?;
     if header.len() > 64 * 1024 * 1024 {
         return Err("场景描述过大".into());
@@ -80,6 +115,12 @@ pub fn save(path: &Path, scene: Scene, store: &Store) -> Result<()> {
         out.write_all(&header)?;
         for m in media {
             m.copy(0, m.info.size, &mut out)?
+        }
+        for proxy in &proxy_files[..proxy_count] {
+            let mut file = File::open(&proxy.path)?;
+            if std::io::copy(&mut file, &mut out)? != proxy.size {
+                return Err("代理缓存数据不完整".into());
+            }
         }
         out.flush()?;
     }
@@ -189,11 +230,20 @@ fn load_shared(mut archive: File) -> Result<Loaded> {
     let Header {
         scene,
         assets: info,
+        proxies,
     } = header(&mut archive)?;
     let size = archive.metadata()?.len();
     let data_start = archive.stream_position()?;
     let available = size.checked_sub(data_start).ok_or("素材目录损坏")?;
-    finish_load(scene, info, Arc::new(archive), data_start, available, 0)
+    finish_load(
+        scene,
+        info,
+        proxies,
+        Arc::new(archive),
+        data_start,
+        available,
+        0,
+    )
 }
 /// Compatibility fallback: snapshot the payload into an anonymous temp file.
 /// Used when the archive cannot be opened with the restricted share mode, so
@@ -203,6 +253,7 @@ fn load_copied(path: &Path) -> Result<Loaded> {
     let Header {
         scene,
         assets: info,
+        proxies,
     } = header(&mut archive)?;
     let size = archive.metadata()?.len();
     let data_start = archive.stream_position()?;
@@ -215,11 +266,20 @@ fn load_copied(path: &Path) -> Result<Loaded> {
     if copied != available {
         return Err("场景数据不完整".into());
     }
-    finish_load(scene, info, Arc::new(backing), 0, available, copied)
+    finish_load(
+        scene,
+        info,
+        proxies,
+        Arc::new(backing),
+        0,
+        available,
+        copied,
+    )
 }
 fn finish_load(
     mut scene: Scene,
     info: Vec<Info>,
+    proxies: Vec<EmbeddedProxy>,
     file: Arc<File>,
     base: u64,
     available: u64,
@@ -244,6 +304,32 @@ fn finish_load(
             info: entry,
             source,
         });
+    }
+    // Populate the local proxy cache without blocking playback on any damaged
+    // cache entry; a missing proxy can always be regenerated later.
+    let mut embedded_total = 0u64;
+    for proxy in proxies {
+        let Some(end) = proxy.offset.checked_add(proxy.size) else {
+            continue;
+        };
+        if proxy.offset < offset || end > available {
+            continue;
+        }
+        embedded_total = embedded_total.saturating_add(proxy.size);
+        if embedded_total > 1024 * 1024 * 1024 {
+            break;
+        }
+        let Some(start) = base.checked_add(proxy.offset) else {
+            continue;
+        };
+        let _ = crate::proxy::restore_embedded_proxy(
+            &proxy.kind,
+            &proxy.hash,
+            proxy.width,
+            file.as_ref(),
+            start,
+            proxy.size,
+        );
     }
     let mut item_ids = HashSet::new();
     for i in &scene.items {

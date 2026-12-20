@@ -663,16 +663,24 @@ function detailGifIds(focusId) {
 // Adaptive video ladder. The UI picks the smallest tier that covers the card's
 // on-screen width in device pixels (falling back to the original file when no
 // tier is smaller than the source). Adjacent tiers differ by only 1.2-1.33x.
-const VIDEO_TIER_WIDTHS = [480, 640, 800, 960, 1200, 1440, 1920, 2560];
+// Keep the first tier at 640 wide (640×360 for a 16:9 source): Chromium
+// software-decodes sub-360p H.264, whereas 640-wide proxies use the GPU
+// hardware video decoder. A 480-wide tier made many small videos consume CPU.
+const VIDEO_TIER_WIDTHS = [640, 800, 960, 1200, 1440, 1920, 2560];
 const VIDEO_TIER_DOWNGRADE = 1.15;
 // Incoming layers are prepared a couple at a time. Everything else keeps
 // playing its current layer; no main-thread frame waits on a decoder.
 const VIDEO_HANDOFF_LIMIT = 3;
+// Keep a few recently detached original decoders paused so zooming back in
+// does not pay another 0.5-1.5 s metadata/first-frame load. Only the three
+// most recently replaced originals are retained; they stop decoding at once.
+const ORIGINAL_VIDEO_STASH_LIMIT = 3;
+const originalVideoStash = [];
 // A cold ladder tier can take seconds to generate. While a large on-screen
 // video waits for its exact tier, allow a few of the closest cards to use the
 // always-available original instead of showing an upscaled low tier.
 const VIDEO_ORIGINAL_FALLBACK_LIMIT = 3;
-const VIDEO_ORIGINAL_FALLBACK_MIN_NEED = 800;
+const VIDEO_ORIGINAL_FALLBACK_MIN_NEED = 640;
 const VIDEO_TIER_FALLBACK_WAIT = 30;
 const VIDEO_HANDOFF_ATTEMPTS = 4;
 const VIDEO_HANDOFF_FADE_MS = 140;
@@ -968,6 +976,82 @@ function nextVideoHandoffFrame(signal) {
     signal.addEventListener("abort", onAbort, { once: true });
   });
 }
+function disposeOriginalVideoStash(video) {
+  if (!video) return;
+  detachVideoElement(video);
+  try {
+    video.pause();
+  } catch {}
+  try {
+    video.removeAttribute("src");
+    video.load();
+  } catch {}
+  video.remove();
+}
+function releaseOriginalVideoStash(node) {
+  const video = node?.videoOriginalStash;
+  if (!video) return;
+  node.videoOriginalStash = null;
+  const index = originalVideoStash.findIndex((entry) => entry.video === video);
+  if (index >= 0) originalVideoStash.splice(index, 1);
+  disposeOriginalVideoStash(video);
+}
+function releaseOriginalMeta(node) {
+  const video = node?.videoOriginalMeta;
+  if (!video) return;
+  node.videoOriginalMeta = null;
+  disposeOriginalVideoStash(video);
+}
+function startOriginalMeta(node, url) {
+  if (!node || !url || !node.isConnected || node.videoOriginalMeta || node.videoOriginalStash)
+    return;
+  const video = el("video");
+  video.preload = "metadata";
+  video.muted = true;
+  video.playsInline = true;
+  video.src = url;
+  node.videoOriginalMeta = video;
+  video.load();
+}
+function stashOriginalVideo(node, video) {
+  releaseOriginalVideoStash(node);
+  releaseOriginalMeta(node);
+  if (!video || video.error || video.readyState < 1 || !video.currentSrc) {
+    disposeOriginalVideoStash(video);
+    return;
+  }
+  node.videoOriginalStash = video;
+  originalVideoStash.push({ node, video });
+  while (originalVideoStash.length > ORIGINAL_VIDEO_STASH_LIMIT) {
+    const oldest = originalVideoStash.shift();
+    if (oldest.node.videoOriginalStash === oldest.video) oldest.node.videoOriginalStash = null;
+    const url = oldest.video.currentSrc;
+    disposeOriginalVideoStash(oldest.video);
+    startOriginalMeta(oldest.node, url);
+  }
+}
+function takeOriginalVideoStash(node) {
+  const video = node?.videoOriginalStash;
+  if (!video) return null;
+  if (video.error || video.readyState < 1 || !video.currentSrc) {
+    releaseOriginalVideoStash(node);
+    return null;
+  }
+  node.videoOriginalStash = null;
+  const index = originalVideoStash.findIndex((entry) => entry.video === video);
+  if (index >= 0) originalVideoStash.splice(index, 1);
+  return video;
+}
+function takeOriginalMeta(node) {
+  const video = node?.videoOriginalMeta;
+  if (!video) return null;
+  node.videoOriginalMeta = null;
+  if (video.error) {
+    disposeOriginalVideoStash(video);
+    return null;
+  }
+  return video;
+}
 function startVideoHandoff(i, node, tier) {
   const active = node.playback;
   if (
@@ -979,7 +1063,9 @@ function startVideoHandoff(i, node, tier) {
     return false;
   const target = tier === null ? src(i) : node.videoTiers.get(tier)?.url;
   if (!target) return false;
-  const standby = el("video");
+  const reusedStandby =
+    tier === null ? takeOriginalVideoStash(node) || takeOriginalMeta(node) : null;
+  const standby = reusedStandby || el("video");
   standby.className = "video-handoff";
   standby.playsInline = true;
   standby.preload = "auto";
@@ -989,6 +1075,8 @@ function startVideoHandoff(i, node, tier) {
   standby.volume = active.volume;
   if ("preservesPitch" in active) standby.preservesPitch = active.preservesPitch;
   presentVideoLayer(i, standby, 0);
+  const fromTier = node.videoTierWidth ?? null;
+  const fastUpgrade = fromTier !== null && videoTierRank(tier) > videoTierRank(fromTier);
   const h = {
     tier,
     kind: tier === null ? "original" : "proxy",
@@ -998,6 +1086,7 @@ function startVideoHandoff(i, node, tier) {
     started: performance.now(),
     attempts: 0,
     lead: 0.1,
+    fastUpgrade,
     activeTime: undefined,
     standbyTime: undefined,
     alignedPlaying: false,
@@ -1052,8 +1141,10 @@ function startVideoHandoff(i, node, tier) {
     },
     { signal },
   );
-  standby.src = target;
-  standby.load();
+  if (!reusedStandby) {
+    standby.src = target;
+    standby.load();
+  }
   prepareVideoHandoff(i, node, h).catch((error) => {
     if (h.closed) return;
     if (error === VIDEO_HANDOFF_ABORTED) {
@@ -1075,7 +1166,53 @@ async function prepareVideoHandoff(i, node, h) {
     () => standby.readyState >= 1,
   );
   if (!videoHandoffLive(i, node, h)) return;
+  h.metadataMs = Math.round(performance.now() - h.started);
   if (!standby.videoWidth || !standby.videoHeight) throw new Error("视频源没有有效画面");
+  if (h.fastUpgrade) {
+    // Zooming in is latency-sensitive: waiting for two decoders to present the
+    // exact same timestamp can cost 1-2 s. Give the sharper layer only a short
+    // load/seek budget, then hard-cut at the current playhead. Old proxy keeps
+    // drawing until this swap; the heavier layer takes over as soon as ready.
+    const deadline = h.started + 250;
+    const playing = h.forcePlaying || (!active.paused && !active.ended);
+    standby.loop = active.loop;
+    standby.defaultPlaybackRate = standby.playbackRate = active.playbackRate || 1;
+    standby.volume = active.volume;
+    if (!standby.paused) standby.pause();
+    const setTarget = () => {
+      const duration = Number.isFinite(standby.duration) ? standby.duration : 0;
+      const time = active.currentTime || 0;
+      const target = duration > 0 ? Math.min(time, Math.max(0, duration - 0.02)) : time;
+      try {
+        standby.currentTime = target;
+      } catch {}
+    };
+    setTarget();
+    const remaining = deadline - performance.now();
+    if (remaining > 0) {
+      try {
+        await awaitVideoEvent(
+          standby,
+          ["seeked", "canplay", "loadeddata"],
+          signal,
+          remaining,
+          () => !standby.seeking && standby.readyState >= 2,
+        );
+      } catch (error) {
+        if (signal.aborted || !videoHandoffLive(i, node, h)) return;
+        // Budget exhausted: still hard-cut below so the sharper layer can load
+        // immediately without waiting on the frame-locked alignment path.
+      }
+    }
+    if (!videoHandoffLive(i, node, h)) return;
+    h.fastWaitMs = Math.round(performance.now() - h.started);
+    if (playing) setTarget();
+    h.forcePlaying = playing;
+    h.alignedPlaying = playing;
+    h.recovered = true;
+    finalizeVideoHandoff(i, node, h);
+    return;
+  }
   let synced = false;
   for (let attempt = 0; attempt < VIDEO_HANDOFF_ATTEMPTS && !synced; attempt++) {
     if (!videoHandoffLive(i, node, h)) return;
@@ -1172,7 +1309,11 @@ async function prepareVideoHandoff(i, node, h) {
       if (!active.paused && !active.ended) continue;
       const drift = active.currentTime - standby.currentTime;
       h.lastDrift = drift;
-      if (Math.abs(drift) <= VIDEO_HANDOFF_SYNC_PAUSED) {
+      // Hardware-encoded proxies can differ from the original's final frame /
+      // duration by one frame (~17-20 ms at 60 fps). While paused, a one-frame
+      // difference is harmless and must not keep the 4K original alive forever.
+      const pausedTolerance = h.tier !== null ? 0.035 : VIDEO_HANDOFF_SYNC_PAUSED;
+      if (Math.abs(drift) <= pausedTolerance) {
         synced = true;
         break;
       }
@@ -1322,6 +1463,9 @@ function finalizeVideoHandoff(i, node, h) {
     attempts: h.attempts,
     drift: h.lastDrift,
     duration: Math.round(performance.now() - h.started),
+    recovered: !!h.recovered,
+    metadataMs: h.metadataMs,
+    fastWaitMs: h.fastWaitMs,
   });
   const { active, standby } = h;
   h.closed = true;
@@ -1333,6 +1477,7 @@ function finalizeVideoHandoff(i, node, h) {
   const playing = h.forcePlaying || (!active.paused && !active.ended);
   const resume = h.tier === null && !!node.videoResumeAfterError;
   if (resume) node.videoResumeAfterError = false;
+  const stashActiveOriginal = h.tier !== null && node.videoTierWidth === null;
   if (wasPlayer) node.stopFrameSync?.();
   detachVideoElement(active);
   active.muted = true;
@@ -1345,11 +1490,14 @@ function finalizeVideoHandoff(i, node, h) {
   standby.muted = muted;
   standby.style.opacity = i.opacity ?? 1;
   active.replaceWith(standby);
-  active.removeAttribute("src");
-  try {
-    active.load();
-  } catch {}
-  active.remove();
+  if (stashActiveOriginal) stashOriginalVideo(node, active);
+  else {
+    active.removeAttribute("src");
+    try {
+      active.load();
+    } catch {}
+    active.remove();
+  }
   node.playback = standby;
   node.videoTierWidth = h.tier;
   node.videoFallbackOriginal = h.tier === null && !!h.fallbackOriginal;
@@ -1436,6 +1584,51 @@ function failVideoHandoff(i, node, h, error) {
     error: String(error?.message || error),
   });
   if (h.tier !== null) {
+    const message = String(error?.message || error);
+    if (
+      /超时|对齐/.test(message) &&
+      h.standby &&
+      h.standby.videoWidth > 0 &&
+      h.standby.readyState >= 1
+    ) {
+      // The proxy is loaded but the GPU-saturated original cannot rendezvous
+      // on an exact frame. Fall back to a direct swap at the same playhead:
+      // keep every other video running, release only this original, and let
+      // the already-loaded 640p layer resume playback immediately. This is
+      // what makes zooming out actually drop the heavy 4K decoders.
+      h.recovered = true;
+      h.attempts++;
+      h.forcePlaying = h.forcePlaying || (!h.active.paused && !h.active.ended);
+      const standbyDuration = Number.isFinite(h.standby.duration) ? h.standby.duration : 0;
+      const time = h.active.currentTime || 0;
+      const target =
+        standbyDuration > 0 ? Math.min(time, Math.max(0, standbyDuration - 0.02)) : time;
+      try {
+        h.standby.currentTime = target;
+      } catch {}
+      logVideoHandoff({
+        id: i.id,
+        tier: h.tier,
+        ok: false,
+        fallbackSwap: true,
+        attempts: h.attempts,
+        drift: h.lastDrift,
+        error: message,
+      });
+      finalizeVideoHandoff(i, node, h);
+      return;
+    }
+    if (/超时/.test(String(error?.message || error))) {
+      // A valid proxy can miss its frame deadline while a busy GPU is still
+      // decoding many originals. Keep the card playing; retry this tier later
+      // instead of permanently disabling it (and never pause the originals).
+      const retryTier = h.tier;
+      cancelVideoHandoff(node, h);
+      if (!node.videoRetry) node.videoRetry = {};
+      node.videoRetry[videoTierKey(retryTier)] = performance.now() + 3000;
+      setTimeout(schedulePlaybackSettle, 3100);
+      return;
+    }
     node.videoProxyFailed = true;
     const st = node.videoTiers?.get(h.tier);
     if (st) {
@@ -2195,7 +2388,7 @@ function makeNode(i) {
           if (player === video) syncPlayer();
           ready();
           // The original metadata has now published videoOriginalAspect; let the
-          // proxy scheduler start the 480p fetch for small / off-screen cards.
+          // proxy scheduler start the 640p fetch for small / off-screen cards.
           schedulePlaybackSettle();
         };
         video.ontimeupdate = video.onseeked = () => {
@@ -2391,6 +2584,8 @@ function render() {
     ) {
       if (node.playback instanceof GifPlayer) node.playback.dispose();
       else node.playback?.pause();
+      releaseOriginalVideoStash(node);
+      releaseOriginalMeta(node);
       disposeVideoProxy(node);
       if (node.preview) forgetPreview(node);
       node.embedHead?.remove();
@@ -3407,7 +3602,7 @@ async function gifExportFrames(list) {
   }
   return frames;
 }
-// Videos playing small / off-screen run the 480-wide proxy. Exports and
+// Videos playing small / off-screen run the 640-wide proxy. Exports and
 // clipboard images must stay at source resolution, so fetch the matching
 // original frame for those proxy players (selected / large players already
 // show the original video element and need no override).

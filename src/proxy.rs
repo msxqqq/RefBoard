@@ -7,7 +7,7 @@
 //! is the SHA-256 of the source content plus the requested profile, so it
 //! survives `.rboard` id reassignment and deduplicates identical media.
 //!
-//! The same module also builds lightweight 480-wide H.264 video proxies for
+//! The same module also builds lightweight 640+-wide H.264 video proxies for
 //! videos that are shown small or off screen; see `render_video`.
 use crate::{
     Result,
@@ -48,6 +48,9 @@ const TEMP_PREFIX: &str = ".tmp-";
 /// card's on-screen width in device pixels (falling back to the original once
 /// no tier is smaller than the source). Every tier keeps the source timeline,
 /// frame rate and timestamps so two tiers can be frame-locked during a handoff.
+// The UI starts at 640 wide (640×360): Chromium software-decodes sub-360p
+// H.264, while this tier uses the GPU video decoder. Keep legacy 480 files
+// addressable so the existing cache can still be trimmed after upgrading.
 pub(crate) const VIDEO_WIDTHS: &[u32] = &[480, 640, 800, 960, 1200, 1440, 1920, 2560];
 const VIDEO_CACHE_LIMIT: u64 = 512 * 1024 * 1024;
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(120);
@@ -157,6 +160,141 @@ fn read_cache(path: &Path) -> Option<Vec<u8>> {
         is_gif(&bytes)
     };
     ok.then_some(bytes)
+}
+
+/// A generated proxy that exists in the local cache and can be included at the
+/// end of a `.rboard` archive. The scene is content-addressed, so the cache key
+/// (source SHA-256 + kind + width) stays valid when the board is moved.
+pub(crate) struct PortableProxyFile {
+    pub kind: &'static str,
+    pub hash: String,
+    pub width: u32,
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+const EMBEDDED_PROXY_LIMIT: u64 = 1024 * 1024 * 1024;
+
+/// Existing proxy tiers for the scene's own media, in a deterministic order.
+/// Only cache entries requested by the current UI are considered (the legacy
+/// 480 video tier is intentionally left out). Missing/unavailable caches are
+/// simply skipped; embedding is an optimization, never a save requirement.
+pub(crate) fn portable_files(media: &[Media]) -> Vec<PortableProxyFile> {
+    let mut out = Vec::new();
+    let mut total = 0u64;
+    for item in media {
+        let ext = item.info.ext.as_str();
+        let is_video = crate::MOVIES.contains(&ext);
+        let is_gif = ext == "gif";
+        if !is_video && !is_gif {
+            continue;
+        }
+        let Ok(hash) = content_hash(item).map(|digest| hex(&digest)) else {
+            continue;
+        };
+        let cache = if is_video {
+            video_cache_dir().map(|dir| (dir, "video", VIDEO_WIDTHS, "mp4"))
+        } else {
+            gif_ladder_cache_dir().map(|dir| (dir, "gif", GIF_WIDTHS, "gif"))
+        };
+        let Some((dir, kind, widths, suffix)) = cache else {
+            continue;
+        };
+        for &width in widths {
+            if is_video && width < 640 {
+                continue;
+            }
+            let path = dir.join(format!("{hash}-{width}.{suffix}"));
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let size = meta.len();
+            if !meta.is_file() || size <= 13 || total.saturating_add(size) > EMBEDDED_PROXY_LIMIT {
+                continue;
+            }
+            total += size;
+            out.push(PortableProxyFile {
+                kind,
+                hash: hash.clone(),
+                width,
+                path,
+                size,
+            });
+        }
+    }
+    out
+}
+
+/// Materialize one proxy embedded in a `.rboard` into the normal local cache
+/// path. Existing valid entries win, so opening on the original machine does
+/// not rewrite unchanged files. Returns whether a new file was installed.
+pub(crate) fn restore_embedded_proxy(
+    kind: &str,
+    hash: &str,
+    width: u32,
+    source: &fs::File,
+    start: u64,
+    size: u64,
+) -> Result<bool> {
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        || size <= 13
+        || size > EMBEDDED_PROXY_LIMIT
+    {
+        return Ok(false);
+    }
+    let (dir, suffix) = match kind {
+        "video" if VIDEO_WIDTHS.contains(&width) => (video_cache_dir(), "mp4"),
+        "gif" if GIF_WIDTHS.contains(&width) => (gif_ladder_cache_dir(), "gif"),
+        _ => return Ok(false),
+    };
+    let Some(dir) = dir else {
+        return Ok(false);
+    };
+    let path = dir.join(format!("{hash}-{width}.{suffix}"));
+    if read_cache(&path).is_some() {
+        return Ok(false);
+    }
+    fs::create_dir_all(&dir)?;
+    let mut input = source.try_clone()?;
+    input.seek(SeekFrom::Start(start))?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".refboard-embedded-")
+        .suffix(&format!(".{suffix}"))
+        .tempfile_in(&dir)?;
+    let copied = std::io::copy(&mut input.take(size), temp.as_file_mut())?;
+    if copied != size {
+        return Err("内嵌代理数据不完整".into());
+    }
+    temp.as_file_mut().flush()?;
+    temp.as_file_mut().seek(SeekFrom::Start(0))?;
+    let mut head = [0u8; 16];
+    let mut read = 0;
+    while read < head.len() {
+        let n = temp.as_file_mut().read(&mut head[read..])?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    let valid = if suffix == "mp4" {
+        read >= 8 && &head[4..8] == b"ftyp"
+    } else {
+        head.starts_with(b"GIF89a") || head.starts_with(b"GIF87a")
+    };
+    if !valid {
+        return Err("内嵌代理格式无效".into());
+    }
+    temp.as_file().sync_all()?;
+    install(temp, &path)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+pub(crate) fn cache_key_hex(item: &Media) -> Result<String> {
+    Ok(hex(&content_hash(item)?))
 }
 
 /// Streaming SHA-256 through BCrypt so large GIFs never have to be loaded in
@@ -480,6 +618,13 @@ fn video_filter(width: u32) -> String {
     format!("scale=w='min({width},iw)':h=-2:flags=bicubic")
 }
 
+/// GPU encoding still needs one software scale/format conversion from 4K
+/// 10-bit frames. Bilinear is cheaper than bicubic for these temporary
+/// preview tiers while remaining smooth enough at small card sizes.
+fn video_filter_hw(width: u32) -> String {
+    format!("scale=w='min({width},iw)':h=-2:flags=bilinear")
+}
+
 fn is_video_cache_name(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".mp4") else {
         return false;
@@ -567,6 +712,33 @@ impl Drop for Slot {
         stats::ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         *ACTIVE_SLOTS.lock().unwrap() -= 1;
         SLOT_READY.notify_one();
+    }
+}
+
+/// Video transcodes share the file-scoped slots above so GIF generation still
+/// gets its own workers, but at most one video FFmpeg runs at a time. A
+/// hardware-decoded 4K60 HEVC proxy job alone can occupy the GPU decoder and
+/// make canvas pan/zoom janky, so background jobs use the CPU decoder plus the
+/// hardware encoder; one worker keeps that CPU cost bounded.
+const MAX_VIDEO_GENERATORS: usize = 1;
+static VIDEO_SLOTS: Mutex<usize> = Mutex::new(0);
+static VIDEO_SLOT_READY: Condvar = Condvar::new();
+
+struct VideoSlot;
+
+fn acquire_video_slot() -> VideoSlot {
+    let mut active = VIDEO_SLOTS.lock().unwrap();
+    while *active >= MAX_VIDEO_GENERATORS {
+        active = VIDEO_SLOT_READY.wait(active).unwrap();
+    }
+    *active += 1;
+    VideoSlot
+}
+
+impl Drop for VideoSlot {
+    fn drop(&mut self) {
+        *VIDEO_SLOTS.lock().unwrap() -= 1;
+        VIDEO_SLOT_READY.notify_one();
     }
 }
 
@@ -896,8 +1068,14 @@ fn video_codec() -> Option<VideoCodec> {
     })
 }
 
-fn video_ffmpeg_command(input: &Path, output: &Path, width: u32) -> Result<Command> {
+fn video_ffmpeg_command(
+    input: &Path,
+    output: &Path,
+    width: u32,
+    hardware_encode: bool,
+) -> Result<Command> {
     let codec = video_codec().ok_or("当前 FFmpeg 缺少 H.264 编码器，无法生成视频代理")?;
+    let hardware_encode = hardware_encode && codec == VideoCodec::MediaFoundation;
     let mut command = Command::new(crate::media::ffmpeg());
     command
         .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
@@ -912,15 +1090,20 @@ fn video_ffmpeg_command(input: &Path, output: &Path, width: u32) -> Result<Comma
             "file,pipe",
             "-threads",
             "2",
-            "-i",
-        ])
+        ]);
+    command
+        .arg("-i")
         .arg(input)
         .arg("-map")
         .arg("0:v:0")
         .arg("-map")
         .arg("0:a:0?")
         .arg("-vf")
-        .arg(video_filter(width))
+        .arg(if hardware_encode {
+            video_filter_hw(width)
+        } else {
+            video_filter(width)
+        })
         .arg("-c:v");
     match codec {
         VideoCodec::LibX264 => {
@@ -929,15 +1112,31 @@ fn video_ffmpeg_command(input: &Path, output: &Path, width: u32) -> Result<Comma
             ]);
         }
         VideoCodec::MediaFoundation => {
-            command.args([
-                "h264_mf",
-                "-rate_control",
-                "quality",
-                "-quality",
-                "85",
-                "-pix_fmt",
-                "yuv420p",
-            ]);
+            if hardware_encode {
+                // h264_mf's hardware MFT accepts NV12 only; with yuv420p it
+                // falls back (or fails) with "format negotiation failed".
+                command.args([
+                    "h264_mf",
+                    "-hw_encoding",
+                    "1",
+                    "-rate_control",
+                    "quality",
+                    "-quality",
+                    "70",
+                    "-pix_fmt",
+                    "nv12",
+                ]);
+            } else {
+                command.args([
+                    "h264_mf",
+                    "-rate_control",
+                    "quality",
+                    "-quality",
+                    "85",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]);
+            }
         }
     }
     command
@@ -956,16 +1155,29 @@ fn video_ffmpeg_command(input: &Path, output: &Path, width: u32) -> Result<Comma
 }
 
 fn run_video_ffmpeg(input: &Path, output: &Path, width: u32) -> Result<()> {
-    let mut log = tempfile::tempfile()?;
-    let log_child = log.try_clone()?;
-    let mut command = video_ffmpeg_command(input, output, width)?;
-    command.stderr(Stdio::from(log_child));
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => return Err(format!("无法启动 FFmpeg：{error}").into()),
-    };
-    let status = wait_timeout_labeled(&mut child, VIDEO_TIMEOUT, "视频代理")?;
-    if !status.success() {
+    // Background proxy transcodes deliberately decode with FFmpeg's CPU
+    // decoder. A 4K60 HEVC hardware decode alone can saturate the GPU's fixed
+    // function decoder and starve canvas pan/zoom and video playback; the
+    // CPU cost is bounded to one below-normal worker instead. Encoding still
+    // uses the GPU hardware MFT when available.
+    for hardware_encode in [true, false] {
+        let mut log = tempfile::tempfile()?;
+        let log_child = log.try_clone()?;
+        let mut command = video_ffmpeg_command(input, output, width, hardware_encode)?;
+        command.stderr(Stdio::from(log_child));
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => return Err(format!("无法启动 FFmpeg：{error}").into()),
+        };
+        let status = wait_timeout_labeled(&mut child, VIDEO_TIMEOUT, "视频代理")?;
+        if status.success() {
+            return Ok(());
+        }
+        if hardware_encode {
+            // The hardware MFT depends on the GPU/driver and the source
+            // profile. A fast failure falls back to software encoding.
+            continue;
+        }
         let mut bytes = Vec::new();
         let _ = log.seek(SeekFrom::Start(0));
         let _ = (&mut log).take(4096).read_to_end(&mut bytes);
@@ -978,7 +1190,7 @@ fn run_video_ffmpeg(input: &Path, output: &Path, width: u32) -> Result<()> {
         }
         return Err(format!("FFmpeg 无法生成视频代理：{text}").into());
     }
-    Ok(())
+    unreachable!()
 }
 
 fn is_mp4(bytes: &[u8]) -> bool {
@@ -1005,6 +1217,7 @@ fn generate_video(item: &Media, dir: &Path, cache_path: &Path, width: u32) -> Re
         .suffix(".mp4")
         .tempfile_in(dir)?;
     {
+        let _video_slot = acquire_video_slot();
         let _slot = acquire_slot();
         run_video_ffmpeg(input, output.path(), width)?;
     }
@@ -1016,7 +1229,7 @@ fn generate_video(item: &Media, dir: &Path, cache_path: &Path, width: u32) -> Re
     install(output, cache_path)
 }
 
-/// Return a cached 480-wide H.264 proxy for a video, generating it on demand.
+/// Return a cached H.264 proxy at the requested ladder width, on demand.
 pub fn render_video(item: &Media, spec: &str) -> Result<Vec<u8>> {
     let width = video_profile(spec)?;
     if !crate::MOVIES.contains(&item.info.ext.as_str()) {

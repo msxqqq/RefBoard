@@ -1213,6 +1213,53 @@ fn serve_keeps_range_head_and_gif_poster_semantics_for_shared_media() -> Result<
 /// time. The trim test uses an explicit directory and does not need the lock.
 static PROXY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[test]
+fn embedded_proxy_cache_survives_board_move_without_ffmpeg() -> Result<()> {
+    let _serial = PROXY_TEST_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir()?;
+    let gif_dir = dir.path().join("GifProxyLadder-v1");
+    let video_dir = dir.path().join("VideoProxy-v1");
+    proxy::use_gif_ladder_cache_dir(&gif_dir);
+    proxy::use_video_cache_dir(&video_dir);
+    let store = Store::default();
+    let mut items = vec![];
+    let mut media = vec![];
+    for (id, name, data) in [
+        (1u64, "clip.mp4", b"video-source-bytes".as_slice()),
+        (2, "clip.gif", b"gif-source-bytes".as_slice()),
+    ] {
+        let source_path = dir.path().join(name);
+        fs::write(&source_path, data)?;
+        let item = Media::from_path(source_path, id)?;
+        store.lock().unwrap().insert(id, item.clone());
+        media.push(item);
+        items.push(json!({
+            "id": id, "asset": id, "x": 0, "y": 0, "w": 320, "h": 180
+        }));
+    }
+    let mut video_proxy = vec![0u8; 4096];
+    video_proxy[..12].copy_from_slice(b"\x00\x00\x00\x20ftypisom");
+    let mut gif_proxy = b"GIF89a".to_vec();
+    gif_proxy.resize(4096, 0x2c);
+    fs::create_dir_all(&video_dir)?;
+    fs::create_dir_all(&gif_dir)?;
+    let video_key = proxy::cache_key_hex(&media[0])?;
+    let gif_key = proxy::cache_key_hex(&media[1])?;
+    fs::write(video_dir.join(format!("{video_key}-640.mp4")), &video_proxy)?;
+    fs::write(gif_dir.join(format!("{gif_key}-640.gif")), &gif_proxy)?;
+    let board = dir.path().join("portable.rboard");
+    let scene = serde_json::from_value(json!({"items": items, "camera": [0, 0, 1]}))?;
+    scene::save(&board, scene, &store)?;
+    let asset_bytes: u64 = media.iter().map(|m| m.info.size).sum();
+    assert!(fs::metadata(&board)?.len() > asset_bytes + 128);
+    fs::remove_dir_all(&video_dir)?;
+    fs::remove_dir_all(&gif_dir)?;
+    let loaded = scene::load(&board)?;
+    assert_eq!(proxy::render_video(&loaded.assets[0], "640")?, video_proxy);
+    assert_eq!(proxy::render(&loaded.assets[1], "640")?, gif_proxy);
+    Ok(())
+}
+
 fn proxy_ffmpeg_available() -> bool {
     std::process::Command::new(crate::media::ffmpeg())
         .arg("-version")
