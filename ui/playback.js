@@ -8,8 +8,8 @@
 //   native   <img class="animation" src=url> runs Chromium's own GIF animation.
 //            Used for ordinary 1x, looped playback starting at frame 0. It has
 //            no ImageDecoder and no per-frame canvas cache. gifTimeline's frame
-//            start times drive a virtual clock for position/index; the rAF tick
-//            is cheap and only calls changed() when the frame index changes.
+//            start times drive a virtual clock. Only the selected player needs
+//            per-frame UI updates; other native players sample on demand.
 //   precise  <canvas class="animation"> painted from ImageDecoder.VideoFrames.
 //            Used for pause, step, seek, rate != 1, loop == false and non-zero
 //            starts. Pausing freezes the current <img> frame onto the canvas
@@ -41,23 +41,116 @@
 // a non-zero item.time is ignored on open and playback starts at 0 natively;
 // only a paused item restores its exact timestamp.
 //
-// 360p/15fps overview proxy (native path only):
-//   The original GIF still owns the timeline (times/duration/index/position).
-//   When the *displayed* long edge is <= 420 device px, a native overview may
-//   use /media/<id>?proxy=360 (fetched once as Blob -> objectURL). The request
-//   is raced for ~120ms at a native start; if the proxy is cold, the original
-//   image starts instead and the proxy is adopted at a loop boundary once it
-//   arrives. Zooming past the threshold switches back to the original at the
-//   next loop boundary, always restarting position at 0. Exact (ImageDecoder)
-//   playback always uses the original URL. A failed proxy request (404,
-//   network, or an undecodable objectURL) sets proxyFailed permanently and is
-//   never retried; dispose aborts the request and revokes the objectURL.
-//   Board integration: call `player.retarget(item, cam[2], devicePixelRatio)`
-//   (or `retarget(cssLongEdge)`) from settlePlayback() for prompt prefetching;
-//   otherwise the player measures its element at native starts / loop
-//   boundaries. The original logical size is exposed as `player.width/height`
-//   (the proxy <img>'s naturalWidth is only 360x202, so addAssets must prefer
-//   player.width/height for GIFs).
+// Dense boards use a 240px long-edge preview for small looping GIFs.
+// Only that tier samples time. It never uses source frame numbers for decoding.
+// Metadata, cache hits and cold transcodes have independent queues so a slow
+// FFmpeg job cannot block a warm preview. No queue owns a playback slot.
+function gifWorkQueue(limit) {
+  let running = 0;
+  const waiting = [];
+  function pump() {
+    while (running < limit && waiting.length) {
+      const { run, resolve, reject } = waiting.shift();
+      running++;
+      Promise.resolve().then(run).then(resolve, reject).finally(() => {
+        running--;
+        pump();
+      });
+    }
+  }
+  return (run, urgent = false) => new Promise((resolve, reject) => {
+    const entry = { run, resolve, reject };
+    if (urgent) waiting.unshift(entry);
+    else waiting.push(entry);
+    pump();
+  });
+}
+const readGifMetadata = gifWorkQueue(4);
+const readGifCache = gifWorkQueue(6);
+const buildGifCache = gifWorkQueue(3);
+// A full-timeline palette pass can buffer hundreds of scaled frames. Serialize
+// these cold HD jobs, leaving cache hits and live playback independent.
+const buildGifDetail = gifWorkQueue(1);
+const freezeGifFrame = gifWorkQueue(3);
+// Independent first-frame queues keep the pointer target out of a backlog of
+// neighbouring cards. Slots are released immediately after the first paint.
+const focusGifDetail = gifWorkQueue(1);
+const prepareGifDetail = gifWorkQueue(1);
+const readBackgroundGifPart = gifWorkQueue(3);
+const GIF_PART_BYTES = 4 * 1024 * 1024;
+const largeGif = size => size > GIF_PART_BYTES && typeof ReadableStream === "function";
+
+// The custom WebView protocol materializes each response in Rust and again in
+// Chromium. Bound that cost per dispatch and start decoding before EOF. Keep
+// compressed parts as blobs so the next native loop needs no second disk read.
+// Keep just the leading range of one hovered original. A fast sweep over
+// many cards must not issue a request per pointermove or start a decoder.
+let hoverGif = null, hoverGifTimer = 0, hoverGifRead = null;
+function warmGif(player) {
+  if (hoverGif === player) return;
+  clearTimeout(hoverGifTimer);
+  hoverGifRead?.controller.abort();
+  hoverGifRead = null;
+  hoverGif = player;
+  if (!player) return;
+  hoverGifTimer = setTimeout(() => {
+    if (player.disposed || !player.active || player.paused || !player.proxyInUse ||
+        player.detailJob || player.originalUrl || !largeGif(player.sourceBytes)) return;
+    const controller = new AbortController();
+    const promise = fetch(player.url, {
+      headers: {Range: "bytes=0-" + (GIF_PART_BYTES - 1)}, priority: "low", signal: controller.signal,
+    }).then(async response => {
+      if (response.status !== 206) {
+        response.body?.cancel?.();
+        return null;
+      }
+      return {response, data: await response.arrayBuffer()};
+    }).catch(() => null);
+    hoverGifRead = {controller, promise};
+  }, 100);
+}
+function gifParts(url, size, signal, complete, priority = false) {
+  let offset = 0;
+  const parts = [];
+  return new ReadableStream({
+    async pull(controller) {
+      const last = Math.min(size, offset + GIF_PART_BYTES) - 1;
+      const read = async () => {
+        if (signal.aborted) throw signal.reason;
+        const response = await fetch(url, {
+          signal, headers: {Range: "bytes=" + offset + "-" + last},
+        });
+        if (!response.ok) throw Error("GIF 分段读取失败");
+        return {response, data: await response.arrayBuffer()};
+      };
+      let first;
+      if (!offset && hoverGifRead && hoverGif?.url === url) {
+        const cached = hoverGifRead;
+        hoverGifRead = null;
+        first = await cached.promise;
+      }
+      const {response, data} = first || await (priority ? read() : readBackgroundGifPart(read));
+      if (signal.aborted) throw signal.reason;
+      const full = response.status === 200 && offset === 0 && data.byteLength === size;
+      if (!full && (response.status !== 206 || data.byteLength !== last - offset + 1 ||
+          response.headers.get("content-range") !== "bytes " + offset + "-" + last + "/" + size))
+        throw Error("GIF 分段范围不匹配");
+      if (complete) parts.push(new Blob([data]));
+      offset += data.byteLength;
+      controller.enqueue(new Uint8Array(data));
+      if (offset === size) {
+        controller.close();
+        if (complete) complete(new Blob(parts, {type: "image/gif"}));
+        parts.length = 0;
+      }
+    },
+    cancel() { parts.length = 0; },
+  });
+}
+async function gifFileBlob(url, size, signal) {
+  const stream = gifParts(url, size, signal, null);
+  return new Response(stream, {headers: {"Content-Type": "image/gif"}}).blob();
+}
 
 // Find the presentation interval containing the playhead. Both GIF delays
 // and video time stamps may be irregular.
@@ -141,10 +234,7 @@ function timelineFromMeta(meta) {
 
 // How close to 0 a playhead must be to start a fresh native animation.
 const START_EPSILON = 0.001;
-// Overview proxy tuning. PROXY_MAX_EDGE is a *device px* long edge (CSS px *
-// devicePixelRatio); 420 keeps a 360px-wide proxy sharp over a ~200px cell.
-const PROXY_SIDE = 360;
-const PROXY_MAX_EDGE = 420;
+const GIF_OVERVIEW = 240;
 const PROXY_RACE_MS = 120;
 // Adaptive GIF ladder: same widths as the video ladder, each tier keeps the
 // original frame count and delays so adjacent tiers stay frame-synchronized.
@@ -182,7 +272,17 @@ class GifPlayer {
     this.image = null; // native <img> currently driving the animation, if any
     this.mode = "precise"; // "native" | "precise"
     this.exact = false; // true once pause/seek/step/rate/loop entered exact rendering
-    this.selected = false;
+    this._selected = false;
+    this.dense = false;
+    this.nativeTimer = 0;
+    this.detailJob = null;
+    this.zoomMoving = false;
+    this.zoomTarget = false;
+    this.cachedTiers = new Set();
+    this.sourceBytes = 0;
+    this.originalUrl = null;
+    this.nativeRead = null;
+    this.decoderRead = null;
     this.active = true;
     this.error = false;
     this.disposed = false;
@@ -197,6 +297,7 @@ class GifPlayer {
     this.decoderToken = 0;
     this.decoderUrl = this.url;
     this.decoderTier = 0;
+    this.resumeTimes = null;
     this.preparing = null;
     this.drawing = false;
     this.tickId = 0;
@@ -204,11 +305,11 @@ class GifPlayer {
     this.nativeOrigin = null;
     this.nativeToken = 0;
     this.nativePending = false;
-    this.nativeWrap = 0; // loop counter of the current native image
+    this.loadingTier = 0;
     this.nativeHandoff = null;
     this.poster = null;
     // Adaptive GIF ladder state: per-width blob URLs and the wanted/active tier
-    // (0 = the original GIF). Tiers keep the source timeline and frame delays.
+    // (0 = the original GIF).
     this.proxyTiers = new Map();
     this.nativeTier = 0;
     this.wantedTier = 0;
@@ -225,7 +326,7 @@ class GifPlayer {
     this.proxyExplicit = false; // retarget() supplied the authoritative size
     this.allowOriginal = true;
     // Original GIF logical screen size (from gifTimeline/?meta). The proxy img
-    // is only 360x202, so the board should use these for item dimensions.
+    // can be much smaller, so the board uses these for item dimensions.
     this.width = undefined;
     this.height = undefined;
 
@@ -248,6 +349,16 @@ class GifPlayer {
     }
   }
 
+  get selected() {
+    return this._selected;
+  }
+  set selected(value) {
+    if (this._selected === value) return;
+    this._selected = value;
+    if (value && (this.paused || !this.canPlayNative())) this.restoreOriginalDecoder();
+    this.resolveWantedTier();
+    this.scheduleNative();
+  }
   get loop() {
     return this._loop;
   }
@@ -284,6 +395,7 @@ class GifPlayer {
     if (this.duration != null) next = Math.min(next, this.duration);
     next = Math.max(0, next);
     this.cancelNativeStart();
+    this.restoreOriginalDecoder();
     cancelAnimationFrame(this.tickId);
     this.tickId = 0;
     // Any seek leaves native playback for the exact renderer. Freeze the
@@ -327,15 +439,18 @@ class GifPlayer {
     return time < 0 ? time + this.duration : time;
   }
   cancelNativeStart() {
+    this.cancelDetail();
+    this.nativeRead?.abort();
+    this.nativeRead = null;
+    clearTimeout(this.nativeTimer);
+    this.nativeTimer = 0;
     this.nativeToken++;
+    this.loadingTier = 0;
     this.nativePending = false;
   }
 
   // -------------------------------------------------------------------------
-  // Adaptive GIF ladder (native path only; exact playback always uses the
-  // original bytes). The original timeline stays authoritative, and every
-  // ladder tier keeps the source frame count and delays so resolutions stay
-  // frame-synchronized.
+  // Missing tiers fall back to the source, whose timeline stays authoritative.
   // -------------------------------------------------------------------------
   get proxyReady() {
     const state = this.wantedTier ? this.proxyTiers.get(this.wantedTier) : null;
@@ -396,7 +511,15 @@ class GifPlayer {
     if (edge != null) {
       const sourceWidth = this.width || this.sourceWidth || 0;
       const sourceHeight = this.height || this.sourceHeight || 0;
-      if (sourceWidth > GIF_TIER_WIDTHS[0]) {
+      const small = !this.allowOriginal || edge <= (this.wantedTier === GIF_OVERVIEW ? 340 : 290);
+      const benefit = Math.max(sourceWidth, sourceHeight) > GIF_OVERVIEW ||
+        (this.times && this.times.length > this.duration * 15);
+      if (this.selected) {
+        this.wantedTier = 0;
+      } else if (this.dense && small && benefit && this.canPlayNative() &&
+          this.times?.length > 1 && this.times[this.times.length - 1] >= 0.07) {
+        this.wantedTier = GIF_OVERVIEW;
+      } else if (sourceWidth > GIF_TIER_WIDTHS[0]) {
         this.wantedTier =
           this.allowOriginal === false
             ? GIF_TIER_WIDTHS.find((width) => width < sourceWidth - 1) || 0
@@ -407,7 +530,12 @@ class GifPlayer {
     }
     if (this.proxyFailed) return 0;
     const wanted = this.wantedTier || 0;
-    if (wanted) this.requestProxyTier(wanted);
+    if (this.proxyTiers.get(wanted)?.status === "failed") return 0;
+    // During a wheel burst read hits immediately, but do not launch an
+    // FFmpeg process for each transient width on the way to the final one.
+    if (wanted && this.active && !this.paused && this.timeline && this.canPlayNative() &&
+        (!this.zoomMoving || this.cachedTiers.has(wanted)))
+      this.requestProxyTier(wanted);
     return wanted;
   }
   // Board-facing hint (safe to call on every settle/view):
@@ -416,9 +544,10 @@ class GifPlayer {
   //   retarget(..., allowOriginal) when false, stay on the smallest proxy tier
   //                                (used for culled / off-screen GIFs)
   //   retarget()                  measure the element itself
-  // It updates the wanted tier and starts prefetching. An already-playing
-  // native image changes tier only at its next loop boundary.
-  retarget(itemOrEdge, zoom = 1, dpr, allowOriginal = true) {
+  // A ready full-timeline tier can take over at the current position.
+  // The overview is adopted only at the next loop boundary.
+  retarget(itemOrEdge, zoom = 1, dpr, allowOriginal = true, dense = false,
+      targeted = false, moving = false) {
     if (this.disposed) return (this.wantedTier || 0) > 0;
     const ratio =
       typeof dpr === "number" && dpr > 0
@@ -458,16 +587,32 @@ class GifPlayer {
       this.sourceWidth = sourceWidth;
       this.sourceHeight = sourceHeight;
     }
+    const hintChanged = this.zoomTarget !== targeted || this.zoomMoving !== moving ||
+      this.allowOriginal !== allowOriginal;
+    this.zoomTarget = targeted;
+    this.zoomMoving = moving;
     this.allowOriginal = allowOriginal !== false;
+    const previous = this.wantedTier;
+    const densityChanged = this.dense !== dense;
+    this.dense = dense;
     const wanted = this.resolveWantedTier();
     this.proxyWanted = wanted > 0;
-    if (!wanted && this.mode === "precise" && this.paused && this.active && this.proxyFrozen) {
-      // A paused precise frame may have been frozen from a proxy <img>. Once
-      // the display asks for the original, repaint from the real decoder.
+    if (previous !== this.wantedTier || densityChanged || hintChanged) {
+      this.pruneProxyTiers();
+      this.scheduleNative();
+    }
+    if ((!wanted || wanted > this.proxyFrozenWidth) && this.mode === "precise" &&
+        this.paused && this.active && this.proxyFrozen && (this.zoomTarget || !this.dense || !wanted)) {
+      // Let a zoomed paused card bypass the background pause corrections.
       this.exact = true;
       this.prepare().catch(() => this.failed());
     }
     return wanted > 0;
+  }
+  warmFallback() {
+    const width = GIF_TIER_WIDTHS[0];
+    return this.wantedTier === GIF_OVERVIEW && !this.cachedTiers.has(GIF_OVERVIEW) &&
+      this.cachedTiers.has(width) && this.proxyTiers.get(width)?.status !== "failed" ? width : 0;
   }
   requestProxyTier(width) {
     if (!width || this.disposed || this.proxyFailed) return null;
@@ -487,17 +632,37 @@ class GifPlayer {
     state.controller = controller;
     state.aborted = false;
     state.error = null;
-    state.promise = (async () => {
+    const enqueue = this.cachedTiers.has(width) ? readGifCache :
+      width === GIF_OVERVIEW ? buildGifCache : buildGifDetail;
+    state.promise = enqueue(async () => {
       try {
-        const response = await fetch(this.url + "?proxy=" + width, {
-          signal: controller.signal,
-        });
+        // A wheel gesture or a closed board can make a queued request obsolete.
+        if (state.aborted || this.disposed || !this.active || this.paused ||
+            (width !== this.wantedTier && width !== this.warmFallback())) {
+          this.proxyTiers.delete(width);
+          return null;
+        }
+        const file = this.url + "?proxy=" + width;
+        const signal = controller.signal;
+        // Know the size before pulling a large tier across the WebView bridge.
+        // Cold encodes complete on HEAD, without transferring their output.
+        const probe = width >= GIF_TIER_WIDTHS[0] && typeof ReadableStream === "function";
+        let response = await fetch(file, {signal, method: probe ? "HEAD" : "GET"});
         if (!response.ok) throw Error("GIF 代理不可用");
-        const blob = await response.blob();
+        const bytes = Number(response.headers?.get("content-length")) || 0;
         if (state.aborted || this.disposed || this.proxyTiers.get(width) !== state) return null;
-        if (!blob || (typeof blob.size === "number" && blob.size === 0))
-          throw Error("GIF 代理为空");
-        const objectUrl = URL.createObjectURL(blob);
+        let objectUrl;
+        if (largeGif(bytes) && probe) {
+          state.fileBytes = bytes;
+          objectUrl = file;
+        } else {
+          state.fileBytes = 0;
+          if (probe) response = await fetch(file, {signal});
+          if (!response.ok) throw Error("GIF 代理不可用");
+          const blob = await response.blob();
+          if (!blob?.size) throw Error("GIF 代理为空");
+          objectUrl = URL.createObjectURL(blob);
+        }
         if (state.aborted || this.disposed || this.proxyTiers.get(width) !== state) {
           try {
             URL.revokeObjectURL(objectUrl);
@@ -506,40 +671,50 @@ class GifPlayer {
         }
         state.objectUrl = objectUrl;
         state.status = "ready";
-        return objectUrl;
+        this.cachedTiers.add(width);
+        this.pruneProxyTiers();
+        if (this.wantedTier === width) this.scheduleNative();
+        return state.objectUrl;
       } catch (error) {
         if (state.aborted || this.disposed || this.proxyTiers.get(width) !== state) return null;
         state.status = "failed";
         state.error = error;
-        // A failed tier means FFmpeg is unavailable or the proxy is invalid:
-        // keep the original GIF from now on instead of retrying every tier.
-        this.proxyFailed = true;
+        // One damaged tier must not disable every other resolution.
+        if (this.wantedTier === width) this.scheduleNative();
         return null;
       } finally {
         if (this.proxyTiers.get(width) === state) state.controller = null;
       }
-    })();
+    }, this.zoomTarget);
     state.promise.catch(() => {});
     return state.promise;
   }
-  failProxy(error) {
-    this.proxyFailed = true;
-    for (const state of this.proxyTiers.values()) {
-      if (state.status === "loading") {
-        state.aborted = true;
-        try {
-          state.controller?.abort();
-        } catch {}
-      }
-      state.status = "failed";
-      state.error = error || state.error;
+  failProxy(width, error) {
+    const state = this.tierState(width);
+    if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
+    state.objectUrl = null;
+    state.status = "failed";
+    state.error = error;
+    this.cachedTiers.delete(width);
+  }
+  dropOriginal() {
+    if (this.originalUrl) URL.revokeObjectURL(this.originalUrl);
+    this.originalUrl = null;
+  }
+  saveGifBlob(tier, blob) {
+    if (this.disposed || !blob.size) return;
+    if (!tier) {
+      this.originalUrl ??= URL.createObjectURL(blob);
+      return;
     }
-    this.proxyWanted = false;
-    this.wantedTier = 0;
-    this.proxyInUse = false;
-    this.proxyObjectUrl = null;
+    const state = this.proxyTiers.get(tier);
+    if (state?.fileBytes && state.status === "ready") {
+      state.objectUrl = URL.createObjectURL(blob);
+      state.fileBytes = 0;
+    }
   }
   abortProxy() {
+    this.dropOriginal();
     for (const state of this.proxyTiers.values()) {
       state.aborted = true;
       try {
@@ -560,23 +735,28 @@ class GifPlayer {
     if (this.proxyFailed) return 0;
     let wanted = this.resolveWantedTier();
     if (!wanted) return 0;
-    let state = this.tierState(wanted);
+    const state = this.tierState(wanted);
     if (state.objectUrl) return wanted;
-    this.requestProxyTier(wanted);
-    state = this.tierState(wanted);
-    if (state.objectUrl) return wanted;
+    // An older board may already have hundreds of 480px tiers. Use these
+    // during the first overview build instead of opening full-size sources.
+    const fallback = this.warmFallback();
     if (state.promise) {
       // Hot tier: use it right away. Cold tier (FFmpeg generation may take
       // seconds): start the original now and adopt the tier at a loop boundary.
-      const timeout = new Promise((resolve) =>
-        setTimeout(resolve, GifPlayer.PROXY_RACE_MS ?? PROXY_RACE_MS),
-      );
-      await Promise.race([state.promise, timeout]);
+      let timer;
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(resolve, GifPlayer.PROXY_RACE_MS ?? PROXY_RACE_MS);
+      });
+      const candidates = [state.promise, timeout];
+      if (fallback) candidates.push(this.requestProxyTier(fallback));
+      await Promise.race(candidates);
+      clearTimeout(timer);
     }
     if (this.disposed || token !== this.nativeToken || this.paused) return null;
     wanted = this.resolveWantedTier();
-    state = wanted ? this.proxyTiers.get(wanted) : null;
-    if (wanted && state?.objectUrl) return wanted;
+    if (wanted && this.proxyTiers.get(wanted)?.objectUrl) return wanted;
+    if (wanted === GIF_OVERVIEW && fallback && this.proxyTiers.get(fallback)?.objectUrl)
+      return fallback;
     return 0;
   }
   shouldRetargetNative() {
@@ -587,13 +767,13 @@ class GifPlayer {
     if (!state || !state.objectUrl) {
       // A large cold tier may still be generating. Rather than showing an
       // upscaled smaller image indefinitely, fall back to the original at the
-      // loop boundary. Once the tier arrives, nativeTick's precise switch
+      // loop boundary. Once the tier arrives, a resolution change
       // adopts it immediately from the original.
       return this.allowOriginal !== false && this.nativeTier > 0 && wanted >= 800 && wanted > this.nativeTier;
     }
     return wanted !== this.nativeTier;
   }
-  // Called from nativeTick at a loop boundary: reload the native <img> from
+  // Called at a loop boundary: reload the native <img> from
   // the preferred tier and restart position at 0.
   restartNativeForSource() {
     if (
@@ -623,12 +803,11 @@ class GifPlayer {
   // virtual clock at 0. A later loop boundary retries if still mismatched.
   resumeNativeOld() {
     this.nativeOrigin = performance.now();
-    this.nativeWrap = 0;
     this.position = 0;
     this.index = 0;
     this.displayed = 0;
     this.startedAt = this.nativeOrigin;
-    this.nativeTick(performance.now());
+    this.scheduleNative();
   }
   // Fade the incoming tier <img> in over the outgoing one. Both images start
   // at the loop boundary and are driven by Chromium's own GIF decoder; the
@@ -703,10 +882,13 @@ class GifPlayer {
   pruneProxyTiers() {
     const keep = new Set();
     if (this.nativeTier) keep.add(this.nativeTier);
+    if (this.loadingTier) keep.add(this.loadingTier);
     if (this.wantedTier) keep.add(this.wantedTier);
-    for (const width of this.recentTiers || []) keep.add(width);
+    if (this.decoderTier) keep.add(this.decoderTier);
+    if (this.nativePending) keep.add(this.warmFallback());
+    if (!this.dense) for (const width of this.recentTiers) keep.add(width);
     for (const [width, state] of this.proxyTiers) {
-      if (keep.has(width) || state.status === "loading") continue;
+      if (keep.has(width) || state.status !== "ready") continue;
       if (state.objectUrl) {
         try {
           URL.revokeObjectURL(state.objectUrl);
@@ -725,7 +907,12 @@ class GifPlayer {
   async startNative(token = ++this.nativeToken, fadeFrom = null) {
     if (this.disposed || this.error || this.paused || !this.active) return false;
     this.completeNativeHandoff();
+    this.cancelDetail();
+    this.nativeRead?.abort();
+    this.nativeRead = null;
     this.nativeToken = token;
+    clearTimeout(this.nativeTimer);
+    this.nativeTimer = 0;
     this.nativePending = true;
     cancelAnimationFrame(this.tickId);
     this.tickId = 0;
@@ -734,11 +921,18 @@ class GifPlayer {
     this.position = 0;
     this.index = 0;
     this.startedAt = performance.now();
-    const timelinePromise = this.loadTimeline();
-    // Let the board finish its synchronous node construction/place()/view()
-    // before measuring the display size. This lets large, on-screen GIFs skip
-    // the proxy request entirely while overview cells pick it up immediately.
-    await Promise.resolve();
+    // Metadata includes cache availability. Wait for it before racing a
+    // transcode against the original, avoiding two simultaneous full reads.
+    try {
+      await this.loadTimeline();
+    } catch (error) {
+      if (this.nativeToken === token) this.nativePending = false;
+      throw error;
+    }
+    if (!this.canPlayNative()) {
+      if (this.nativeToken === token) this.nativePending = false;
+      return false;
+    }
     let img = null;
     let chosenTier = 0;
     let loadedAt = 0;
@@ -751,12 +945,30 @@ class GifPlayer {
         return false;
       }
       const chosen = await this.pickNativeSource(token);
-      if (chosen == null) {
+      if (chosen == null || this.disposed || token !== this.nativeToken || this.paused) {
         if (this.nativeToken === token) this.nativePending = false;
         return false;
       }
-      const src = chosen === 0 ? this.url : this.proxyTiers.get(chosen)?.objectUrl;
+      const state = chosen ? this.proxyTiers.get(chosen) : null;
+      const bytes = chosen ? state?.fileBytes : this.originalUrl ? 0 : this.sourceBytes;
+      let src = chosen ? state?.objectUrl : this.originalUrl || this.url;
       if (!src) continue;
+      if (largeGif(bytes)) {
+        const read = new AbortController();
+        this.nativeRead = read;
+        this.loadingTier = chosen;
+        try {
+          const blob = await gifFileBlob(src, bytes, read.signal);
+          if (this.disposed || token !== this.nativeToken || this.paused) return false;
+          this.saveGifBlob(chosen, blob);
+          src = chosen ? state.objectUrl : this.originalUrl;
+        } catch {
+          if (read.signal.aborted || token !== this.nativeToken) return false;
+          // Keep the standard image request as a fallback on older engines.
+        } finally {
+          if (this.nativeRead === read) this.nativeRead = null;
+        }
+      }
       const next = new Image();
       next.alt = "";
       next.draggable = false;
@@ -768,19 +980,22 @@ class GifPlayer {
         };
         next.onerror = () => reject(Error("GIF 读取失败"));
       });
+      this.loadingTier = chosen;
       next.src = src;
       try {
-        await Promise.all([timelinePromise, loaded]);
+        await loaded;
       } catch (error) {
         next.onload = next.onerror = null;
         if (chosen !== 0 && !this.disposed) {
           // Fetching the proxy worked but Chromium could not decode it. Treat
           // it as permanently unavailable and fall back to the original.
-          this.failProxy(error);
+          this.failProxy(chosen, error);
           continue;
         }
         if (this.nativeToken === token) this.nativePending = false;
         throw error;
+      } finally {
+        if (token === this.nativeToken) this.loadingTier = 0;
       }
       next.onload = next.onerror = null;
       if (
@@ -797,7 +1012,8 @@ class GifPlayer {
       }
       // The display (or the proxy's readiness) may have changed while loading.
       const wantNow = this.resolveWantedTier();
-      if (wantNow !== chosen && attempt < 2) continue;
+      if (wantNow !== chosen && attempt < 2 &&
+          (!wantNow || this.proxyTiers.get(wantNow)?.objectUrl)) continue;
       img = next;
       chosenTier = chosen;
       loadedAt = at;
@@ -810,17 +1026,18 @@ class GifPlayer {
     this.image = img;
     this.rememberTier(this.nativeTier);
     this.nativeTier = chosenTier;
+    if (chosenTier) this.dropOriginal();
     this.rememberTier(chosenTier);
     this.proxyInUse = chosenTier !== 0;
     this.proxyObjectUrl = chosenTier
       ? this.proxyTiers.get(chosenTier)?.objectUrl || null
       : null;
     this.nativeOrigin = loadedAt || performance.now();
-    this.nativeWrap = 0;
     this.mode = "native";
     this.exact = false;
     this.decoderUrl = this.url;
     this.decoderTier = 0;
+    this.resumeTimes = null;
     // Drop the frame cache; the native image owns playback from here on.
     this.decoderToken++;
     this.closeDecoder();
@@ -831,6 +1048,7 @@ class GifPlayer {
     if (fade) this.beginNativeHandoff(fade, img);
     else this.showElement(img);
     this.releaseCanvas();
+    this.pruneProxyTiers();
     const now = performance.now();
     this.position = this.nativeTime(now);
     this.index = frameAt(this.times, this.position);
@@ -845,35 +1063,43 @@ class GifPlayer {
       this.changed?.();
       return true;
     }
-    this.nativeTick(now);
+    this.scheduleNative();
     return true;
+  }
+
+  // Chromium advances every native image independently. Only the playback
+  // bar needs a frame callback. A pending source change gets one wakeup at
+  // the next loop boundary; stable unselected players have no JS clock.
+  scheduleNative() {
+    this.updateDetail();
+    if (this.mode !== "native" || this.disposed || this.paused || !this.active || this.nativePending)
+      return;
+    cancelAnimationFrame(this.tickId);
+    this.tickId = 0;
+    clearTimeout(this.nativeTimer);
+    this.nativeTimer = 0;
+    if (this.selected) this.tickId = requestAnimationFrame(this.nativeTick);
+    if (!this.duration || !this.shouldRetargetNative()) return;
+    const remaining = this.duration - this.nativeTime(performance.now());
+    this.nativeTimer = setTimeout(() => {
+      this.nativeTimer = 0;
+      if (this.mode === "native" && !this.disposed && !this.paused && this.active &&
+          this.shouldRetargetNative()) this.restartNativeForSource();
+    }, Math.ceil(remaining * 1000));
   }
 
   nativeTick = (now) => {
     this.tickId = 0;
-    if (this.disposed || this.paused || this.mode !== "native" || !this.active) return;
-    if (this.times && this.duration && this.nativeOrigin != null) {
-      const position = this.nativeTime(now);
-      this.position = position;
-      const wraps = Math.floor(Math.max(0, now - this.nativeOrigin) / 1000 / this.duration);
-      const index = frameAt(this.times, position);
-      if (index !== this.index) {
-        this.index = index;
-        this.displayed = index;
-        this.changed?.();
-      }
-      if (!this.nativePending && this.maybeStartPreciseTierSwitch()) return;
-      // Only a loop boundary may change the native source (proxy <-> original);
-      // the fresh <img> then restarts at position 0 with the original timeline.
-      if (wraps !== this.nativeWrap) {
-        this.nativeWrap = wraps;
-        if (!this.nativePending && this.shouldRetargetNative()) {
-          this.restartNativeForSource();
-          return;
-        }
-      }
+    if (!this.selected || this.disposed || this.paused || this.mode !== "native" || !this.active) return;
+    this.position = this.nativeTime(now);
+    const index = frameAt(this.times, this.position);
+    if (index !== this.index) {
+      this.index = index;
+      this.displayed = index;
+      this.changed?.();
     }
-    this.tickId = requestAnimationFrame(this.nativeTick);
+    if (this.mode === "native" && this.selected && !this.paused && this.active && !this.disposed)
+      this.tickId = requestAnimationFrame(this.nativeTick);
   };
 
   // Stop the native image at the live virtual time, freeze its current frame
@@ -901,7 +1127,6 @@ class GifPlayer {
     const wasProxy = this.proxyInUse;
     this.mode = "precise";
     this.nativeOrigin = null;
-    this.nativeWrap = 0;
     this.showElement(this.canvas);
     let frozen = false;
     if (img && img.complete && img.naturalWidth) {
@@ -929,72 +1154,172 @@ class GifPlayer {
     this.scheduleTick();
     this.prepare().catch(() => this.failed());
   }
-  // A clearer tier is already cached while this GIF plays natively. Waiting
-  // for the next loop boundary can take a whole GIF cycle (seconds). Instead
-  // temporarily draw exact frames of the new tier on the canvas at the same
-  // playhead, and hand back to a native <img> at the next loop boundary.
-  maybeStartPreciseTierSwitch() {
-    if (
-      this.disposed ||
-      this.error ||
-      this.paused ||
-      !this.active ||
-      this.mode !== "native" ||
-      this.selected ||
-      this.nativePending ||
-      !this.canPlayNative() ||
-      !this.times
-    )
-      return false;
-    const wanted = this.wantedTier || 0;
-    if (!wanted || wanted === this.nativeTier) return false;
+  // null = keep playing, 0 = original, positive = full-timeline proxy.
+  // Only upgrades need a mid-loop switch. Downgrades can wait until wrap.
+  detailTier() {
+    if (!this.active || this.paused || this.nativePending || !this.times || !this.duration ||
+        !this.canPlayNative() || typeof ImageDecoder !== "function") return null;
+    const current = this.mode === "native" ? this.nativeTier : this.decoderTier;
+    if (!current) return null;
+    if (this.selected) return 0;
+    if (!this.allowOriginal || (this.zoomMoving && !this.zoomTarget)) return null;
+    const wanted = this.wantedTier;
+    if (!wanted) return 0;
+    if (wanted === GIF_OVERVIEW || wanted <= current) return null;
+    if (this.detailJob?.tier === 0 && this.zoomMoving) return 0;
     const state = this.proxyTiers.get(wanted);
-    if (!state?.objectUrl) return false;
-    // The board retargets once zooming settles. If the measured display edge
-    // has moved away from that retarget, a new wheel gesture is in progress;
-    // do not start decoder work in the middle of it.
-    const measured = this.measureDisplayEdge();
-    if (
-      this.proxyExplicit &&
-      measured != null &&
-      this.proxyEdge > 0 &&
-      Math.abs(measured - this.proxyEdge) > Math.max(2, this.proxyEdge * 0.02)
-    )
-      return false;
-    return this.beginPreciseTierSwitch(wanted);
+    if (state?.objectUrl) return state.nativeOnly ? 0 : wanted;
+    // Wait for a local cache hit, never for a cold transcode. Keep an
+    // already-running original read across intermediate wheel widths.
+    if (this.detailJob?.tier === 0) return 0;
+    if (this.cachedTiers.has(wanted) && state?.status === "loading") return null;
+    // A cold tier on a neighbouring card should not start a full-size
+    // decoder alongside the pointer target. Keep animating its current layer.
+    if (this.dense && !this.zoomTarget && this.proxyEdge < 800) return null;
+    return 0;
   }
-  beginPreciseTierSwitch(tier) {
-    if (
-      this.disposed ||
-      this.error ||
-      this.paused ||
-      !this.active ||
-      this.mode !== "native" ||
-      this.selected ||
-      !this.times
-    )
-      return false;
-    const state = this.proxyTiers.get(tier);
-    if (!state?.objectUrl) return false;
-    this.snapshotNative();
-    this.rememberTier(this.nativeTier);
-    this.nativeTier = tier;
-    this.rememberTier(tier);
-    this.proxyInUse = tier !== 0;
-    this.proxyFrozen = false;
-    this.proxyFrozenWidth = 0;
-    this.decoderUrl = state.objectUrl;
-    this.decoderTier = tier;
-    this.decoderToken++;
-    this.closeDecoder();
-    this.decoderPromise = null;
-    this.exact = true;
-    this.startedAt = performance.now();
-    this.changed?.();
-    this.paint();
-    this.scheduleTick();
-    this.pruneProxyTiers();
-    return true;
+  cancelDetail() {
+    const job = this.detailJob;
+    if (!job) return;
+    this.detailJob = null;
+    job.controller.abort();
+    try { job.decoder?.close(); } catch {}
+  }
+  updateDetail() {
+    const tier = this.detailTier();
+    const focused = this.selected || this.zoomTarget;
+    if (this.detailJob?.tier === tier && (!focused || this.detailJob.focused || this.detailJob.started))
+      return;
+    this.cancelDetail();
+    if (tier == null) return;
+    const job = {tier, focused, controller: new AbortController(), decoder: null, started: false};
+    this.detailJob = job;
+    const enqueue = focused ? focusGifDetail : prepareGifDetail;
+    enqueue(() => this.prepareDetail(job)).catch(() => {
+      // A failed standby must never turn a playing GIF into an error card.
+      // The native timer can still retry the source at the next wrap.
+    });
+  }
+  detailTime(now = performance.now()) {
+    // Wheel input and decoding can finish between two rAF callbacks. Both
+    // renderers must use the same live clock when committing a 1x upgrade.
+    if (this.mode === "native") return this.nativeTime(now);
+    return (this.position + Math.max(0, now - this.startedAt) / 1000) % this.duration;
+  }
+  async prepareDetail(job) {
+    const live = () => this.detailJob === job && this.detailTier() === job.tier;
+    let image;
+    try {
+      if (!live()) return;
+      if (!job.focused && this.dense) {
+        // Keep one background handoff per refresh even with memory cache hits.
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        if (!live()) return;
+      }
+      job.started = true;
+      const tier = job.tier;
+      const state = tier ? this.proxyTiers.get(tier) : null;
+      const url = tier ? state?.objectUrl : this.originalUrl || this.url;
+      if (!url) return;
+      const bytes = tier ? state?.fileBytes : this.originalUrl ? 0 : this.sourceBytes;
+      const signal = job.controller.signal;
+      const streaming = largeGif(bytes) && !this.disableStream;
+      let decoder;
+      job.streaming = streaming;
+      if (streaming) {
+        const stream = gifParts(url, bytes, signal, blob => {
+          if (!signal.aborted) this.saveGifBlob(tier, blob);
+        }, job.focused);
+        decoder = new ImageDecoder({data: stream, type: "image/gif", preferAnimation: true});
+        decoder.completed?.catch(() => {});
+      } else {
+        let data;
+        if (largeGif(bytes)) {
+          const blob = await gifFileBlob(url, bytes, signal);
+          if (!live()) return;
+          this.saveGifBlob(tier, blob);
+          data = await blob.arrayBuffer();
+        } else {
+          const response = await fetch(url, {signal, priority: "high"});
+          if (!response.ok || !live()) return;
+          data = await response.arrayBuffer();
+        }
+        if (!live()) return;
+        decoder = new ImageDecoder({
+          data, type: "image/gif", preferAnimation: true, transfer: [data],
+        });
+      }
+      job.decoder = decoder;
+      await decoder.tracks.ready;
+      if (!live()) return;
+      const track = decoder.tracks.selectedTrack;
+      if ((!streaming || decoder.complete) && track?.frameCount && track.frameCount !== this.times.length) {
+        // A legacy proxy with a different timeline is safe for native loops
+        // only. Never pass source indices into it, even during a fast zoom.
+        if (tier) {
+          this.tierState(tier).nativeOnly = true;
+          this.updateDetail();
+        }
+        return;
+      }
+      // Request the live frame after reading the source. Decoding a late
+      // frame may have to replay many GIF deltas, so catch up once before
+      // committing. The existing layer keeps animating throughout.
+      let target = frameAt(this.times, this.detailTime());
+      for (let attempt = 0; attempt < 2; attempt++) {
+        ({image} = await decoder.decode({frameIndex: target}));
+        if (!live()) return;
+        const latest = frameAt(this.times, this.detailTime());
+        if (latest === target || attempt === 1) break;
+        image.close();
+        image = null;
+        target = latest;
+      }
+      const now = performance.now();
+      const position = this.detailTime(now);
+      this.draw(image, target);
+      job.decoder = null;
+      this.detailJob = null;
+      this.cancelNativeStart();
+      cancelAnimationFrame(this.tickId);
+      this.completeNativeHandoff();
+      this.showElement(this.canvas);
+      this.image = null;
+      this.nativeOrigin = null;
+      this.mode = "precise";
+      this.exact = true;
+      this.decoderToken++;
+      this.closeDecoder();
+      this.decoder = decoder;
+      this.decoderRead = streaming ? job.controller : null;
+      this.decoderPromise = null;
+      this.preparing = null;
+      this.resumeTimes = null;
+      this.decoderUrl = tier ? state.objectUrl : this.url;
+      this.decoderTier = this.nativeTier = tier;
+      if (tier) this.dropOriginal();
+      this.rememberTier(tier);
+      this.proxyInUse = tier !== 0;
+      this.proxyObjectUrl = tier ? url : null;
+      this.proxyFrozenWidth = 0;
+      this.position = position;
+      this.index = frameAt(this.times, position);
+      this.startedAt = now;
+      this.scheduleTick();
+      if (this.index !== target) this.paint();
+      this.changed?.();
+      this.pruneProxyTiers();
+    } catch (error) {
+      // Some WebView builds only support complete buffers in ImageDecoder.
+      if (live() && !this.disableStream && job.streaming) {
+        this.disableStream = true;
+        this.cancelDetail();
+        this.updateDetail();
+      }
+    } finally {
+      image?.close();
+      if (this.detailJob === job) this.cancelDetail();
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1003,7 +1328,7 @@ class GifPlayer {
   loadTimeline() {
     if (this.timeline) return Promise.resolve(this.timeline);
     if (this.timelinePromise) return this.timelinePromise;
-    const task = this.fetchTimeline();
+    const task = readGifMetadata(() => this.disposed ? null : this.fetchTimeline());
     this.timelinePromise = task;
     task.catch(() => {
       if (this.timelinePromise === task) this.timelinePromise = null;
@@ -1032,7 +1357,7 @@ class GifPlayer {
     this.timeline = timeline;
     this.times = timeline.times;
     this.duration = timeline.duration;
-    // Logical screen size of the original GIF (not the 360p proxy's size).
+    // Logical screen size of the original GIF.
     this.width = timeline.width;
     this.height = timeline.height;
     this.sourceWidth = timeline.width;
@@ -1064,6 +1389,8 @@ class GifPlayer {
     } catch {
       return null;
     }
+    this.sourceBytes = Number(meta?.bytes) || 0;
+    if (Array.isArray(meta?.cached)) this.cachedTiers = new Set(meta.cached);
     return timelineFromMeta(meta);
   }
   ensureDecoder() {
@@ -1089,11 +1416,20 @@ class GifPlayer {
       this.mode !== "precise"
     )
       return null;
-    const response = await fetch(this.decoderUrl || this.url, {
-      signal: this.controller.signal,
-    });
-    if (!response.ok) throw Error("GIF 读取失败");
-    const data = await response.arrayBuffer();
+    const signal = this.controller.signal;
+    const state = this.decoderTier ? this.proxyTiers.get(this.decoderTier) : null;
+    const url = this.decoderTier ? state?.objectUrl || this.decoderUrl : this.originalUrl || this.url;
+    const bytes = this.decoderTier ? state?.fileBytes : this.originalUrl ? 0 : this.sourceBytes;
+    let data;
+    if (largeGif(bytes)) {
+      const blob = await gifFileBlob(url, bytes, signal);
+      if (this.disposed || token !== this.decoderToken) return null;
+      data = await blob.arrayBuffer();
+    } else {
+      const response = await fetch(url, {signal});
+      if (!response.ok) throw Error("GIF 读取失败");
+      data = await response.arrayBuffer();
+    }
     if (
       this.disposed ||
       this.error ||
@@ -1101,6 +1437,9 @@ class GifPlayer {
       this.mode !== "precise"
     )
       return null;
+    // Bulk resume bridges the remainder of a loop on the cached preview.
+    // Its frame indices differ from the original, so map by its own timestamps.
+    this.resumeTimes = this.decoderTier === GIF_OVERVIEW ? gifTimeline(data).times : null;
     const decoder = new ImageDecoder({
       data,
       type: "image/gif",
@@ -1127,7 +1466,22 @@ class GifPlayer {
       throw error;
     }
   }
+  restoreOriginalDecoder() {
+    if (!this.decoderTier) return;
+    this.decoderToken++;
+    this.closeDecoder();
+    this.decoderPromise = null;
+    this.preparing = null;
+    this.decoderTier = 0;
+    this.decoderUrl = this.url;
+    this.resumeTimes = null;
+    this.displayed = -1;
+    this.proxyInUse = false;
+    this.proxyFrozen = true;
+  }
   closeDecoder() {
+    this.decoderRead?.abort();
+    this.decoderRead = null;
     const decoder = this.decoder;
     this.decoder = null;
     if (decoder) {
@@ -1183,33 +1537,53 @@ class GifPlayer {
     if (this.sized && this.displayed === this.index) return;
     if (this.drawing) return;
     this.drawing = true;
+    let token = this.decoderToken;
     try {
       if (!this.times) await this.loadTimeline();
       if (this.disposed || this.mode !== "precise" || !this.times) return;
-      const decoder = await this.ensureDecoder();
-      if (!decoder || this.disposed || this.mode !== "precise") return;
+      const pending = this.ensureDecoder();
+      token = this.decoderToken;
+      const decoder = await pending;
+      if (!decoder || decoder !== this.decoder || this.disposed || this.mode !== "precise") return;
       while (
         !this.disposed &&
         this.mode === "precise" &&
         !this.error &&
-        this.decoder &&
+        decoder === this.decoder &&
         this.displayed !== this.index
       ) {
         const target = this.index;
-        const { image } = await decoder.decode({ frameIndex: target });
+        const frameIndex = this.resumeTimes ? frameAt(this.resumeTimes, this.position) : target;
+        if (this.resumeTimes && this.displayed >= 0 &&
+            frameAt(this.resumeTimes, this.times[this.displayed]) === frameIndex) {
+          this.displayed = target;
+          break;
+        }
+        const { image } = await decoder.decode({ frameIndex });
         try {
           if (
             !this.disposed &&
             this.mode === "precise" &&
-            (target === this.index || !this.paused)
+            decoder === this.decoder && (target === this.index || !this.paused)
           ) {
             this.draw(image, target);
           }
         } finally {
           image.close();
         }
+        // Do not race a late background decoder through every missed frame.
+        // Its next animation tick requests only the newest presentation time.
+        if (this.dense && !this.paused && !this.selected && !this.zoomTarget) break;
       }
     } catch (error) {
+      if (token !== this.decoderToken) return;
+      if (this.decoderRead && !this.disableStream && !this.disposed && this.active) {
+        this.disableStream = true;
+        this.closeDecoder();
+        this.decoderToken++;
+        this.decoderPromise = null;
+        return;
+      }
       // A decoder closed by a switch to native (or dispose) is not a failure.
       if (!this.disposed && !this.error && this.mode === "precise") {
         window.__gifPaintErrors = window.__gifPaintErrors || [];
@@ -1230,6 +1604,8 @@ class GifPlayer {
       }
     } finally {
       this.drawing = false;
+      if (token !== this.decoderToken && !this.disposed && this.active && this.mode === "precise" &&
+          !this.error && this.displayed !== this.index) this.paint();
       this.releaseIfIdle();
     }
   }
@@ -1265,11 +1641,10 @@ class GifPlayer {
       this.position = next;
     }
     const index = frameAt(this.times, this.position);
-    if (index !== this.index) {
-      this.index = index;
-      this.paint();
-      this.changed?.();
-    }
+    const changed = index !== this.index;
+    this.index = index;
+    if (changed || this.displayed !== index) this.paint();
+    if (changed && this.selected) this.changed?.();
     this.tickId = requestAnimationFrame(this.tick);
   };
 
@@ -1332,7 +1707,7 @@ class GifPlayer {
     if (this.disposed || this.error) return Promise.resolve();
     if (!this.paused) {
       // A second play() while already running must not restart the animation.
-      if (this.nativePending) return Promise.resolve();
+      if (this.nativePending || this.mode === "native") return Promise.resolve();
       if (this.active && !this.tickId) return this.beginPlayback();
       return Promise.resolve();
     }
@@ -1355,6 +1730,16 @@ class GifPlayer {
         if (await this.startNative()) return;
       } catch {}
       if (this.disposed || this.error || this.paused || !this.active) return;
+    }
+    if (this.dense && !this.selected && this.canPlayNative() && !this.atStart() &&
+        this.resolveWantedTier() === GIF_OVERVIEW) {
+      const preview = this.proxyTiers.get(GIF_OVERVIEW)?.objectUrl;
+      if (preview && !this.decoder && !this.decoderPromise && !this.preparing && !this.drawing) {
+        this.decoderTier = GIF_OVERVIEW;
+        this.decoderUrl = preview;
+        this.proxyInUse = true;
+        this.displayed = -1;
+      }
     }
     await this.playPrecise();
   }
@@ -1398,10 +1783,19 @@ class GifPlayer {
       cancelAnimationFrame(this.tickId);
       this.tickId = 0;
       if (this.mode === "native") this.snapshotNative();
+      this.restoreOriginalDecoder();
       this.exact = true;
       this.changed?.();
-      // Freeze first (snapshotNative already did) and prepare the exact frame.
-      if (this.active) this.prepare().catch(() => this.failed());
+      // Snapshot immediately. Stagger full-resolution pause corrections so
+      // pressing K on a large group cannot allocate every decoder at once.
+      const correct = () => {
+        if (this.active && this.paused && !this.disposed) return this.prepare();
+      };
+      if (this.active && this.dense && !this.selected)
+        freezeGifFrame(correct).catch(() => {
+          if (this.paused && !this.disposed) this.failed();
+        });
+      else correct()?.catch(() => this.failed());
     }
     this.releaseIfIdle();
   }
@@ -1412,6 +1806,7 @@ class GifPlayer {
     if (this.disposed || this.active === active) return;
     if (!active) {
       this.active = false;
+      this.dropOriginal();
       if (!this.paused) {
         if (this.mode === "native") {
           this.snapshotNative();
@@ -1444,7 +1839,7 @@ class GifPlayer {
       // Only when there is no frame at all (poster failed / could not freeze)
       // fall back to an exact first frame.
       const noFrame = !this.sized && !this.poster && !this.drawing;
-      // A frozen proxy frame is only a 360p still; when the restored view is
+      // A frozen proxy frame may be small; when the restored view is
       // larger than the proxy threshold, repaint it from the original decoder.
       const wantedNow = this.resolveWantedTier();
       const lowRes =
@@ -1465,7 +1860,7 @@ class GifPlayer {
     // start ticking now that it is active again.
     if (this.nativePending) return;
     if (this.mode === "native") {
-      if (!this.tickId) this.nativeTick(performance.now());
+      this.scheduleNative();
       return;
     }
     if (this.selected) {
@@ -1488,6 +1883,8 @@ class GifPlayer {
 
   // Re-evaluate the rendering path when rate/loop changes.
   retune() {
+    this.cancelDetail();
+    this.restoreOriginalDecoder();
     if (this.disposed || this.error || this.paused || !this.active) return;
     if (this.mode === "native") {
       if (!this.canPlayNative()) this.leaveNativeForPrecise();
@@ -1617,7 +2014,9 @@ class GifPlayer {
       c.height = height;
       this.sized = true;
     }
-    this.context.clearRect(0, 0, c.width, c.height);
+    // Every GIF frame covers the backing store. Copy replaces transparent
+    // pixels as well as opaque ones, without a separate full-surface clear.
+    if (this.context.globalCompositeOperation !== "copy") this.context.globalCompositeOperation = "copy";
     this.context.drawImage(image, 0, 0, c.width, c.height);
     this.displayed = index;
     if (index >= 0) this.proxyFrozen = false;
@@ -1640,6 +2039,7 @@ class GifPlayer {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    if (hoverGif === this) warmGif(null);
     this.completeNativeHandoff();
     this.controller.abort();
     this.cancelNativeStart();

@@ -215,8 +215,18 @@ button:focus-visible {
   overflow: hidden;
   isolation: isolate;
 }
-.pyramid:empty {
+.pyramid:empty,
+.video-placeholder {
   background: #242b34;
+}
+.item > .video-placeholder {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+}
+.item.video-loading > .playmark {
+  display: none;
 }
 .pyramid img {
   position: absolute;
@@ -434,12 +444,13 @@ button:focus-visible {
 .handle {
   position: absolute;
   background: var(--handle);
-  width: calc(8px * var(--inv));
-  height: calc(8px * var(--inv));
-  transform: translate(-50%, -50%);
+  /* Keep the layout box fixed when hundreds of selected handles zoom. */
+  width: 8px;
+  height: 8px;
+  transform: translate(-50%, -50%) scale(var(--inv));
   display: none;
   z-index: 3;
-  border: calc(1px * var(--inv)) solid #192e3b;
+  border: 1px solid #192e3b;
 }
 .selected .handle {
   display: block;

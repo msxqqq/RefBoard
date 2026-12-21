@@ -37,9 +37,10 @@ let gesture = null,
   zoomIdleTimer = 0,
   shownGray = null,
   shownGrid = -1;
-// Wheel bursts still hold the current tier; once input pauses for this long
-// the final camera picks the target tier (short enough to feel immediate).
-const ZOOM_IDLE_MS = 20;
+// Keep the pointer responsive on every frame. Only the surrounding cards
+// wait for the short gap between successive wheel notches.
+const ZOOM_IDLE_MS = 90;
+let wheelFrame = 0, wheelDirection = 0, panelWidth = 0;
 let mouse = [innerWidth / 2, innerHeight / 2],
   keys = new Set(),
   clipboard = [],
@@ -394,17 +395,21 @@ function focus(list) {
   try {
     if (focusMode?.key === key) {
       cam = focusMode.cam;
+      // Paint the existing frames at overview scale before waking decoders.
+      focusRestore = focusMode.videoId != null ? { paint: true } : null;
       focusMode = null;
       view();
       return;
     }
-    focusMode = { key, cam: focusMode?.cam || [...cam] };
+    focusRestore = null;
+    const videoId = list.length === 1 && video(list[0]) ? list[0].id : null;
+    focusMode = { key, cam: focusMode?.cam || [...cam], videoId };
     fit(list);
   } finally {
     releasePreviews();
   }
 }
-function zoom(pos, factor) {
+function zoom(pos, factor, wheel = false) {
   if (previewNodes.size) anticipateZoom(factor > 1 ? pos : null);
   const [x, y] = toWorld(pos);
   cam[2] = clamp(cam[2] * factor, 0.001, 500);
@@ -412,13 +417,26 @@ function zoom(pos, factor) {
   cam[0] += x - u;
   cam[1] += y - v;
   focusMode = null;
-  view();
+  if (!wheel) return view();
+  if (previewNodes.size) schedulePreviews();
+  // Update camera math for every event, but change the DOM at most once per
+  // refresh. Register playback in the same frame as the camera update.
+  if (!wheelFrame) wheelFrame = requestAnimationFrame(() => {
+    wheelFrame = 0;
+    if (wheelDirection) cancelOppositeVideoHandoffs(wheelDirection);
+    wheelDirection = 0;
+    view(true);
+  });
+  schedulePlaybackSettle();
 }
-function view() {
+function view(scheduled = false) {
   const z = cam[2],
     [x, y] = screen([0, 0]);
   world.style.transform = "translate(" + x + "px," + y + "px) scale(" + z + ")";
-  world.style.setProperty("--inv", 1 / z);
+  if (shownScale !== z) {
+    world.style.setProperty("--inv", 1 / z);
+    shownScale = z;
+  }
   if (shownGray !== gray) {
     shownGray = gray;
     world.style.filter = gray ? "grayscale(1)" : "";
@@ -431,15 +449,19 @@ function view() {
       "radial-gradient(var(--line) 1px,transparent 1px)",
     ][grid];
   }
-  let step = 50 * z;
-  while (step < 12) step *= 5;
-  while (step > 160) step /= 5;
-  document.body.style.backgroundSize = step + "px " + step + "px";
-  document.body.style.backgroundPosition = x + "px " + y + "px";
+  if (grid) {
+    let step = 50 * z;
+    while (step < 12) step *= 5;
+    while (step > 160) step /= 5;
+    document.body.style.backgroundSize = step + "px " + step + "px";
+    document.body.style.backgroundPosition = x + "px " + y + "px";
+  }
   positionPlayer();
   syncDirectRects();
-  schedulePreviews();
-  schedulePlaybackSettle();
+  if (scheduled !== true) {
+    schedulePreviews();
+    schedulePlaybackSettle();
+  }
 }
 // Pause decode work that cannot be seen. Native animated images and video
 // elements keep decoding even when they are far outside the viewport, so the
@@ -453,12 +475,105 @@ function itemOnScreen(i, margin = 0) {
     ry = ((cos * i.h + sin * i.w) * z) / 2 + margin;
   return x + rx >= 0 && x - rx <= innerWidth && y + ry >= 0 && y - ry <= innerHeight;
 }
+const DENSE_GIF_COUNT = 12;
+let zoomMediaId = null, shownScale = 0;
+let panFrame = 0, panning = false, nextPanCheck = 0;
+let focusRestore = null;
+function panCamera(g, dx, dy) {
+  // A wheel event between samples may have moved the zoom anchor. Only
+  // apply motion since the last sample, at the current scale.
+  cam[0] -= (dx - (g.lastDx ?? 0)) / cam[2];
+  cam[1] -= (dy - (g.lastDy ?? 0)) / cam[2];
+  g.lastDx = dx;
+  g.lastDy = dy;
+  focusMode = null;
+  if (!panning) {
+    panning = true;
+    nextPanCheck = 0;
+    world.style.willChange = "transform";
+  }
+  // A queued wheel frame will apply both camera changes.
+  if (panFrame || wheelFrame) return;
+  panFrame = requestAnimationFrame(now => {
+    panFrame = 0;
+    if (wheelFrame) return;
+    view(true);
+    if (previewNodes.size) schedulePreviews();
+    if (now >= nextPanCheck) schedulePlaybackSettle();
+  });
+}
+function finishPan(originalCamera, cancel) {
+  if (panFrame) cancelAnimationFrame(panFrame);
+  panFrame = 0;
+  panning = false;
+  world.style.willChange = "";
+  if (cancel) cam = originalCamera;
+  view();
+}
+function updateVideoActivity(node, video, active) {
+  if (!active && !video.paused) {
+    node.autoPaused = true;
+    video.pause();
+  } else if (active && node.autoPaused) {
+    node.autoPaused = false;
+    video.play().catch(() => {});
+  }
+  if (active) node.videoSeen = true;
+}
+function updateViewportPlayback(now) {
+  // A focus return and a pan both reuse existing media layers. Check live
+  // visibility each frame so a second Space or a drag cannot replay a stale list.
+  const restoring = focusRestore !== null;
+  if (!restoring && now < nextPanCheck) return;
+  if (panning) nextPanCheck = now + 80;
+  const margin = Math.max(innerWidth, innerHeight) * (panning ? 0.5 : 0.35);
+  let starts = 0, pending = false;
+  for (const i of items) {
+    const node = nodes.get(i.id);
+    if (!node?.playback) continue;
+    const selected = selection.has(i.id);
+    if (selected && node.mediaActive && !node.autoPaused) continue;
+    const active = selected || itemOnScreen(i, node.mediaActive ? margin : (panning ? 48 : 16));
+    if (restoring && active && !selected && (node.autoPaused ||
+        (node.playback instanceof GifPlayer && !node.playback.active && !node.playback.paused))) {
+      // Limit the cost of automatic starts per paint, never the number playing.
+      // Explicit playback and the selected clip bypass this budget.
+      if (starts >= 8 || (starts && performance.now() - now >= 2)) {
+        pending = true;
+        continue;
+      }
+      starts++;
+    }
+    if (node.playback instanceof HTMLVideoElement) {
+      if (active !== node.mediaActive || node.autoPaused)
+        updateVideoActivity(node, node.playback, active);
+      node.mediaActive = active;
+    } else if (active && node.playback instanceof GifPlayer && !node.playback.active) {
+      node.mediaActive = true;
+      node.playback.setActive(true);
+    }
+  }
+  if (restoring) {
+    if (!pending) focusRestore = null;
+    // A final normal pass reevaluates tiers after the last batch of starts.
+    schedulePlaybackSettle();
+  }
+}
 function settlePlayback() {
   visibilityFrame = 0;
-  if (!nodes.size) return;
   const hidden = document.hidden;
+  if (hidden || !nodes.size) focusRestore = null;
+  if (!nodes.size) return;
+  if (focusRestore?.paint) {
+    focusRestore.paint = false;
+    schedulePlaybackSettle();
+    return;
+  }
+  if (!hidden && (panning || focusRestore)) return updateViewportPlayback(performance.now());
   const focus = single()?.id;
   const zooming = performance.now() < zoomBusyUntil;
+  const anchor = zoomMediaId;
+  if (!zooming) zoomMediaId = null;
   // Hysteresis: clips near the edge stay warm through normal zooming and
   // panning, and only decode work that moves well out of view is released.
   // Reactivation still requires entering the viewport.
@@ -468,40 +583,52 @@ function settlePlayback() {
   const proxyJobs = [];
   const itemIndex = new Map(items.map((item) => [item.id, item]));
   let videoCount = 0;
-  for (const node of nodes.values()) if (node.videoTiers) videoCount++;
+  let gifCount = 0, freezes = 0;
+  let moreFreezes = false;
+  for (const node of nodes.values()) {
+    if (node.videoTiers) videoCount++;
+    else if (node.playback instanceof GifPlayer) gifCount++;
+  }
   for (const [id, node] of nodes) {
+    if (!node.playback) continue;
     const i = itemIndex.get(id);
     if (!i) continue;
     // Selected clips stay active (single selection drives the player bar; a
     // multi-selection lets K play/pause every selected video and GIF together).
     const active =
       !hidden && (selection.has(id) || itemOnScreen(i, node.mediaActive ? retention : 16));
-    node.mediaActive = active;
     const playback = node.playback;
+    // Capturing a native GIF into a canvas can require a synchronous raster.
+    // Spread off-screen freezes over several frames. Recheck visibility each
+    // time; selected GIFs stay active and hidden windows release immediately.
+    if (!hidden && !active && playback instanceof GifPlayer && playback.active &&
+        playback.mode === "native" && !playback.paused && (zooming || freezes++ >= 3)) {
+      if (!zooming) moreFreezes = true;
+      playback.cancelDetail();
+      continue;
+    }
+    node.mediaActive = active;
     if (playback instanceof GifPlayer) {
-      // Every visible GIF picks the ladder tier matching its on-screen size;
-      // culled/retained GIFs stay on the smallest tier. Source changes are
-      // deferred until a wheel-zoom burst settles.
-      if (!zooming) playback.retarget?.(i, cam[2], devicePixelRatio, itemOnScreen(i, 0));
+      // Resolve the wheel target now. Other players coalesce intermediate
+      // sizes and continue displaying their current source throughout zoom.
+      const targeted = id === anchor || id === focus;
+      if (active && (!zooming || targeted || playback.zoomMoving || playback.detailJob))
+        playback.retarget?.(i, cam[2], devicePixelRatio, itemOnScreen(i, 0),
+          gifCount >= DENSE_GIF_COUNT, targeted, zooming);
       playback.setActive?.(active);
     } else if (playback instanceof HTMLVideoElement && node.videoTiers) {
-      if (!active) {
-        if (!playback.paused) {
-          node.autoPaused = true;
-          playback.pause();
-        }
-      } else if (node.autoPaused) {
-        node.autoPaused = false;
-        playback.play().catch(() => {});
-      }
-      if (active) node.videoSeen = true;
+      updateVideoActivity(node, playback, active);
       // Pick the smallest H.264 tier that covers the card's on-screen width in
       // device pixels; above the source width (and for the selected video,
       // which drives exact frame stepping/export) the original file wins.
       // Changes are frame-locked handoffs: the old layer keeps playing until a
-      // standby layer shows the very same timestamp. Wheel-zoom bursts defer
-      // new switches, and only a few layers prepare at once.
-      if (hidden || zooming || media.get(i.asset)?.still) continue;
+      // standby layer shows the very same timestamp. The wheel target can
+      // upgrade early without generating intermediate files for its neighbours.
+      // A single-video focus is temporary. Keep neighbouring cards on
+      // their existing tiers, even if a sliver intersects the enlarged view.
+      if (hidden || media.get(i.asset)?.still ||
+          (focusMode?.videoId != null && focusMode.videoId === focus && id !== focus && !playback.error) ||
+          (zooming && (id !== anchor || node.videoHandoff || node.videoTierWidth == null))) continue;
       const selected = id === focus;
       if (selected) node.videoFallbackOriginal = false;
       const visible = itemOnScreen(i, 0);
@@ -536,6 +663,15 @@ function settlePlayback() {
             currentWidth === null && node.videoFallbackOriginal
               ? (ladder.find((width) => width >= needWidth) ?? null)
               : chooseVideoTierWidth(needWidth, currentWidth, ladder);
+        }
+      }
+      if (zooming) {
+        if (!visible || videoTierRank(desired) <= videoTierRank(currentTier)) continue;
+        if (desired !== null && !node.videoTiers.get(desired)?.url) {
+          // Reuse the regular original fallback and its decoder budget.
+          // Do not create proxy jobs for the intermediate wheel positions.
+          videoWaiting.push({i, node, tier: desired, needWidth, ladder});
+          continue;
         }
       }
       // Rebuild the pending list each pass. Obsolete pan/zoom targets never
@@ -590,6 +726,7 @@ function settlePlayback() {
       videoCandidates.push({ i, node, tier: desired });
     }
   }
+  if (moreFreezes) schedulePlaybackSettle();
   pumpVideoProxies(proxyJobs);
   if (!videoCandidates.length && !videoWaiting.length) return;
   const underId = Number(
@@ -645,7 +782,7 @@ function settlePlayback() {
       }
     }
     if (!largerReady) {
-      if (needWidth < VIDEO_ORIGINAL_FALLBACK_MIN_NEED) continue;
+      if (i.id !== anchor && needWidth < VIDEO_ORIGINAL_FALLBACK_MIN_NEED) continue;
       if (fallbackOriginalCount >= VIDEO_ORIGINAL_FALLBACK_LIMIT) continue;
     }
     if (startVideoHandoff(i, node, tier) && tier === null) {
@@ -654,26 +791,6 @@ function settlePlayback() {
       fallbackOriginalCount++;
     }
   }
-}
-const MAX_DETAIL_GIFS = 4;
-function detailGifIds(focusId) {
-  const visible = items.filter((i) => gif(i) && itemOnScreen(i, 0));
-  if (!visible.length) return new Set();
-  const el = document.elementFromPoint(mouse[0], mouse[1])?.closest?.(".item");
-  const underId = Number(el?.dataset.id);
-  const rank = (i) => (i.id === focusId ? 0 : i.id === underId ? 1 : 2);
-  const cx = innerWidth / 2,
-    cy = innerHeight / 2;
-  visible.sort((a, b) => {
-    const r = rank(a) - rank(b);
-    if (r) return r;
-    const [ax, ay] = screen([a.x, a.y]),
-      [bx, by] = screen([b.x, b.y]);
-    return (
-      (ax - cx) ** 2 + (ay - cy) ** 2 - ((bx - cx) ** 2 + (by - cy) ** 2) || a.id - b.id
-    );
-  });
-  return new Set(visible.slice(0, MAX_DETAIL_GIFS).map((i) => i.id));
 }
 // Adaptive video ladder. The UI picks the smallest tier that covers the card's
 // on-screen width in device pixels (falling back to the original file when no
@@ -1410,6 +1527,7 @@ async function chaseVideoAlignment(i, node, h, drift) {
 }
 function detachVideoElement(video) {
   if (!video) return;
+  video.onloadeddata = video.oncanplay = video.onplaying = null;
   video.onloadedmetadata = video.ontimeupdate = video.onseeked = null;
   video.onplay = video.onpause = video.onended = video.onerror = null;
 }
@@ -2049,8 +2167,9 @@ function syncDirectRects() {
   // title bars and annotation frame titles. This keeps the visible stacking
   // order identical to the DOM stacking order.
   const above = [];
+  const directItemIndex = new Map(items.map(i => [i.id, i]));
   for (const node of nodes.values()) {
-    const i = byId(Number(node.dataset.id));
+    const i = directItemIndex.get(Number(node.dataset.id));
     if (!i) continue;
     if (isFrame(i)) {
       const bg = node.firstElementChild,
@@ -2162,6 +2281,28 @@ function syncDirectRects() {
 }
 setInterval(syncEmbedVisibility, 250);
 setInterval(syncDirectRects, 80);
+// Keep the actual media as firstElementChild for layout, export and swaps.
+// The same empty grey surface is used until a frame at the restored time
+// exists. Metadata alone is only enough to size an imported card.
+function addVideoPlaceholder(node) {
+  const surface = el("div");
+  surface.className = "video-placeholder";
+  surface.setAttribute("aria-hidden", "true");
+  node.prepend(surface);
+  node.videoPlaceholder = surface;
+  node.classList.add("video-loading");
+}
+function clearVideoPlaceholder(node) {
+  if (!node.videoPlaceholder) return;
+  node.videoPlaceholder.remove();
+  node.videoPlaceholder = null;
+  node.classList.remove("video-loading");
+}
+function revealVideoPicture(node, video) {
+  if (!node.videoPlaceholder || node.playback !== video || !hasVideoPicture(video)) return;
+  clearVideoPlaceholder(node);
+  video.onloadeddata = video.oncanplay = video.onplaying = null;
+}
 function makeNode(i) {
   const node = el("div");
   node.className = "item";
@@ -2257,7 +2398,7 @@ function makeNode(i) {
       node.append(mark);
       const changed = () => {
         if (!node.playback) return;
-        mark.hidden = !node.playback.paused;
+        if (mark.hidden === node.playback.paused) mark.hidden = !node.playback.paused;
         if (player === node.playback) syncPlayer();
       };
       if (isGif) {
@@ -2271,6 +2412,7 @@ function makeNode(i) {
       }
     }
     if (isVideo) {
+      addVideoPlaceholder(node);
       node.videoTiers = new Map();
       node.videoTierWidth = null;
       node.videoFallbackOriginal = false;
@@ -2291,6 +2433,11 @@ function makeNode(i) {
       // primary handlers: wire a freshly adopted video once it becomes
       // node.playback. Standby layers stay unwired while they prepare.
       const wireVideo = (video) => {
+        if (node.videoPlaceholder) {
+          video.onloadeddata = video.oncanplay = video.onplaying = () => revealVideoPicture(node, video);
+          // A prepared standby already fired its frame events before adoption.
+          revealVideoPicture(node, video);
+        }
         video.onloadedmetadata = () => {
           if (!video.videoWidth || !video.videoHeight) return fallback(video);
           if (!node.videoOriginalAspect) {
@@ -2305,7 +2452,8 @@ function makeNode(i) {
           // proxy scheduler start the 640p fetch for small / off-screen cards.
           schedulePlaybackSettle();
         };
-        video.ontimeupdate = video.onseeked = () => {
+        video.onseeked = () => {
+          revealVideoPicture(node, video);
           if (player === video) syncPlayer();
         };
         video.onplay = () => {
@@ -2348,6 +2496,14 @@ function makeNode(i) {
               frameId = video.requestVideoFrameCallback(onFrame);
           };
           node.stopFrameSync = stop;
+        } else {
+          // Old WebViews only need timeupdate on the single inspected clip.
+          node.startFrameSync = () => {
+            if (player === video) video.ontimeupdate = () => {
+              if (player === video) syncPlayer();
+            };
+          };
+          node.stopFrameSync = () => { video.ontimeupdate = null; };
         }
       };
       node.adoptVideo = wireVideo;
@@ -2372,7 +2528,10 @@ function makeNode(i) {
       // Only the display element changes. Save and extract still use the original asset.
       asset.still = true;
       const image = new Image();
-      image.onload = ready;
+      image.onload = () => {
+        clearVideoPlaceholder(node);
+        ready();
+      };
       image.onerror = failed;
       if (isVideo) {
         disposeVideoProxy(node);
@@ -2390,8 +2549,11 @@ function makeNode(i) {
     if (!isVideo) content.addEventListener("load", ready, { once: true });
     if (!isGif) {
       const source = src(i) + (asset.still ? "?still" : "");
-      if (isVideo && deferVideoSources) deferredVideoQueue.push({ node, content, source });
-      else content.src = source;
+      if (isVideo && deferVideoSources) {
+        const job = {node, content, source, item: i};
+        node.deferredVideo = job;
+        deferredVideoQueue.push(job);
+      } else content.src = source;
     }
   }
   node.prepend(content);
@@ -2440,6 +2602,11 @@ function place(i, node) {
   c.style.imageRendering = i.pixel ? "pixelated" : "auto";
   node.classList.toggle("cropped", !!i.crop);
   c.style.clipPath = i.crop ? "inset(" + i.crop.map((x) => x * 100 + "%").join(" ") + ")" : "";
+  if (node.videoPlaceholder) {
+    node.videoPlaceholder.style.transform = c.style.transform;
+    node.videoPlaceholder.style.opacity = c.style.opacity;
+    node.videoPlaceholder.style.clipPath = c.style.clipPath;
+  }
   if (node.videoHandoff?.standby) {
     const base = i.opacity ?? 1;
     presentVideoLayer(
@@ -2498,7 +2665,15 @@ function render() {
       node.dataset.embedMode !== (i.type === "embed" ? i.embedMode || "capture" : "")
     ) {
       if (node.playback instanceof GifPlayer) node.playback.dispose();
-      else node.playback?.pause();
+      else if (node.playback instanceof HTMLVideoElement) {
+        node.deferredVideo = null;
+        node.releaseVideoLoad?.();
+        node.stopFrameSync?.();
+        detachVideoElement(node.playback);
+        node.playback.pause();
+        node.playback.removeAttribute("src");
+        node.playback.load();
+      } else node.playback?.pause();
       releaseOriginalVideoStash(node);
       releaseOriginalMeta(node);
       disposeVideoProxy(node);
@@ -2508,8 +2683,16 @@ function render() {
       nodes.delete(id);
     }
   }
+  let denseGifs;
   items.forEach((i, index) => {
-    const node = nodes.get(i.id) || makeNode(i);
+    const existing = nodes.get(i.id);
+    const node = existing || makeNode(i);
+    // A warm metadata request can finish before the first animation frame.
+    // Give new players their actual display size before the first request.
+    if (!existing && node.playback instanceof GifPlayer) {
+      denseGifs ??= items.filter(gif).length >= DENSE_GIF_COUNT;
+      node.playback.retarget(i, cam[2], devicePixelRatio, itemOnScreen(i, 0), denseGifs);
+    }
     const rank = selectedRank.get(i.id);
     const base = baseRank.get(i.id) ?? index;
     if (isFrame(i)) {
@@ -2533,6 +2716,7 @@ function render() {
   positionFrameTitles();
   const nextPlayer = nodes.get(single()?.id)?.playback || null;
   if (player !== nextPlayer) {
+    panelWidth = 0;
     closeRates();
     if (player instanceof HTMLVideoElement) player.closest(".item")?.stopFrameSync?.();
     if (player instanceof GifPlayer) {
@@ -2551,6 +2735,7 @@ function render() {
           if (selected === player) toast(error.message);
         });
     } else if (player instanceof HTMLVideoElement) {
+      startQueuedVideo(player.closest(".item"));
       // Timeline probing starts with the first frame step instead of on click.
       player.closest(".item")?.startFrameSync?.();
     }
@@ -2568,24 +2753,46 @@ const importQueue = [];
 let deferVideoSources = false,
   deferredVideoLoads = 0;
 const deferredVideoQueue = [];
+function startQueuedVideo(node) {
+  const job = node?.deferredVideo;
+  if (!job || node.playback !== job.content || !node.isConnected) return;
+  node.deferredVideo = null;
+  job.content.src = job.source;
+}
 function pumpDeferredVideoQueue() {
   while (deferredVideoLoads < 4 && deferredVideoQueue.length) {
     const job = deferredVideoQueue.shift();
-    if (!job.node.isConnected) continue;
+    const {node, content} = job;
+    if (!node.isConnected || node.deferredVideo !== job || node.playback !== content) continue;
     deferredVideoLoads++;
-    let released = false;
     const release = () => {
-      if (released) return;
-      released = true;
+      if (node.releaseVideoLoad !== release) return;
+      node.releaseVideoLoad = null;
       clearTimeout(timer);
+      node.removeEventListener("mediaready", release);
+      content.removeEventListener("error", release);
       deferredVideoLoads--;
-      pumpDeferredVideoQueue();
+      queueMicrotask(pumpDeferredVideoQueue);
     };
+    node.releaseVideoLoad = release;
     const timer = setTimeout(release, 5000);
-    job.node.addEventListener("mediaready", release, { once: true });
-    job.content.addEventListener("error", release, { once: true });
-    job.content.src = job.source;
+    node.addEventListener("mediaready", release, { once: true });
+    content.addEventListener("error", release, { once: true });
+    startQueuedVideo(node);
   }
+}
+function renderOpenedBoard() {
+  const previous = deferVideoSources;
+  deferVideoSources = items.filter(video).length > 10;
+  try {
+    render();
+  } finally {
+    deferVideoSources = previous;
+  }
+  if (!deferredVideoQueue.length) return;
+  for (const job of deferredVideoQueue) job.visible = itemOnScreen(job.item);
+  deferredVideoQueue.sort((a,b) => Number(b.visible) - Number(a.visible));
+  pumpDeferredVideoQueue();
 }
 function addAssets(list, position) {
   if (pending) {
@@ -2697,29 +2904,39 @@ function timeText(t) {
   return Math.floor(t / 60) + ":" + String(Math.floor(t % 60)).padStart(2, "0");
 }
 function syncPlayer(time = player?.currentTime) {
-  panel.hidden = !player;
+  if (panel.hidden !== !player) panel.hidden = !player;
   if (!player) return;
-  $("play").textContent = player.paused ? "▶" : "Ⅱ";
   const isGif = player instanceof GifPlayer;
-  $("now").textContent = timeText(time);
-  $("duration").textContent = timeText(player.duration);
+  // Replacing every text node on every frame invalidates layout even when
+  // only the frame number changed.
+  const label = (id, text) => {
+    const node = $(id);
+    if (node.textContent !== text) node.textContent = text;
+  };
+  label("play", player.paused ? "▶" : "Ⅱ");
+  label("now", timeText(time));
+  label("duration", timeText(player.duration));
   $("seek").value = player.duration ? (time / player.duration) * 10000 : 0;
-  $("sound").hidden = isGif;
+  if ($("sound").hidden !== isGif) $("sound").hidden = isGif;
   const times = player.times;
   const index = times ? frameAt(times, time) : 0;
-  $("frameNumber").textContent = times
+  label("frameNumber", times
     ? String(index + 1).padStart(String(times.length).length) + " / " + times.length
-    : "…";
-  $("prevFrame").disabled = !!times && index === 0;
-  $("nextFrame").disabled = !!times && index === times.length - 1;
-  $("sound").textContent = player.muted ? "静音" : "有声";
-  $("speed").textContent = player.playbackRate + "×";
+    : "…");
+  const first = !!times && index === 0, last = !!times && index === times.length - 1;
+  if ($("prevFrame").disabled !== first) $("prevFrame").disabled = first;
+  if ($("nextFrame").disabled !== last) $("nextFrame").disabled = last;
+  label("sound", player.muted ? "静音" : "有声");
+  label("speed", player.playbackRate + "×");
 }
 function positionPlayer() {
   if (!player || !single()) return;
   const b = bounds([single()]),
     [x, y] = screen([b.x, b.b]);
-  panel.style.left = clamp(x - panel.offsetWidth / 2, 5, innerWidth - panel.offsetWidth - 5) + "px";
+  // Reuse the same player's measured width across the focus transform.
+  if (!panelWidth || (!panning && !focusRestore && focusMode?.videoId == null &&
+      performance.now() >= zoomBusyUntil)) panelWidth = panel.offsetWidth;
+  panel.style.left = clamp(x - panelWidth / 2, 5, innerWidth - panelWidth - 5) + "px";
   panel.style.top = clamp(y + 8, 5, innerHeight - 43) + "px";
   if (ratesOpen()) layoutRates();
 }
@@ -2728,7 +2945,10 @@ function togglePlay(v = player) {
   if (v.paused) {
     if (v instanceof HTMLVideoElement) {
       const node = v.closest(".item");
-      if (node) node.autoPaused = false;
+      if (node) {
+        if (node.deferredVideo) startQueuedVideo(node);
+        node.autoPaused = false;
+      }
     }
     v.play().catch(() => toast("媒体无法播放，可右键选择转换格式"));
   } else v.pause();
@@ -2745,10 +2965,20 @@ function toggleSelectedPlayback() {
       if (!p.paused) continue;
       if (p instanceof HTMLVideoElement) {
         const node = p.closest(".item");
-        if (node) node.autoPaused = false;
+        if (node) {
+          if (node.deferredVideo) startQueuedVideo(node);
+          node.autoPaused = false;
+        }
       }
       Promise.resolve(p.play()).catch(() => toast("媒体无法播放，可右键选择转换格式"));
-    } else if (!p.paused) p.pause();
+    } else {
+      // A group pause also cancels resumptions still waiting for a paint.
+      if (p instanceof HTMLVideoElement) {
+        const node = p.closest(".item");
+        if (node) node.autoPaused = false;
+      }
+      if (!p.paused) p.pause();
+    }
   }
   syncPlayer();
 }
@@ -2886,15 +3116,16 @@ document.onwheel = (e) => {
   if (ratesOpen()) closeRates();
   if (gesture?.mode === "regroup") return;
   mouse = point(e);
+  zoomMediaId = e.deltaY < 0 ? Number(e.target.closest(".item")?.dataset.id) : null;
   zoomBusyUntil = performance.now() + ZOOM_IDLE_MS;
-  if (e.deltaY) cancelOppositeVideoHandoffs(e.deltaY);
+  wheelDirection = e.deltaY;
   clearTimeout(zoomIdleTimer);
   zoomIdleTimer = setTimeout(() => {
     zoomIdleTimer = 0;
     zoomBusyUntil = 0;
     schedulePlaybackSettle();
   }, ZOOM_IDLE_MS);
-  zoom(mouse, Math.exp(-clamp(e.deltaY, -300, 300) * 0.0017));
+  zoom(mouse, Math.exp(-clamp(e.deltaY, -300, 300) * 0.0017), true);
 };
 document.onpointerdown = (e) => {
   if (ratesOpen() && !e.target.closest("#speedControl")) closeRates();
@@ -2916,13 +3147,14 @@ document.onpointerdown = (e) => {
   // while the placeholders settle instead of freezing the board.
   if (gesture) return;
   (playmarkDrag ? e.target.closest(".item") : e.target).setPointerCapture(e.pointerId);
-  const before = snapshot();
+  let before;
   let i = itemAt(e.target),
     mode,
     onHandle = e.target.classList.contains("handle");
   if (e.target === titlebar && e.button === 0) mode = "titleMove";
   else if (e.button === 2) mode = "right";
   else if (e.button === 1 && e.ctrlKey && i && !isFrame(i) && !i.locked && !locked && !draw) {
+    before = snapshot();
     if (!selection.has(i.id)) setSelection([i]);
     mode = "regroup";
   } else if (e.button === 1 || locked || (e.altKey && !e.ctrlKey && !e.shiftKey)) mode = "pan";
@@ -2930,6 +3162,7 @@ document.onpointerdown = (e) => {
   else if (keys.has("z")) mode = "zoom";
   else if (!i) mode = "box";
   else {
+    before = snapshot();
     if (!selection.has(i.id)) setSelection(e.shiftKey ? [...chosen(), i] : [i]);
     else if (!e.shiftKey && [...selection].at(-1) !== i.id) {
       // Clicking a member of a multi-selection brings that card to the front.
@@ -2954,6 +3187,12 @@ document.onpointerdown = (e) => {
                 ? "flip"
                 : "move";
   }
+  if (mode === "pan" || mode === "right") {
+    gesture = {mode, start, cam: [...cam], sx: e.screenX, sy: e.screenY, i,
+      moved: false, shift: e.shiftKey};
+    return;
+  }
+  before ??= snapshot();
   let targets = movable();
   if (mode === "regroup") targets = targets.filter((item) => !isFrame(item));
   // Expand only the drag targets. Editing or deleting a title still acts on the frame itself.
@@ -3094,6 +3333,8 @@ document.onpointermove = (e) => {
   const g = gesture;
   if (!g) {
     if (previewNodes.size) previewHover(e);
+    const hovered = nodes.get(Number(e.target.closest(".item")?.dataset.id))?.playback;
+    warmGif(hovered instanceof GifPlayer ? hovered : null);
     titlebar.classList.toggle(
       "visible",
       (mouse[1] <= 32 && !$("menus").children.length && !modal.open) ||
@@ -3122,10 +3363,7 @@ document.onpointermove = (e) => {
     return;
   }
   if (g.mode === "pan" || g.mode === "right") {
-    cam[0] = g.cam[0] - dx / z;
-    cam[1] = g.cam[1] - dy / z;
-    focusMode = null;
-    view();
+    panCamera(g, dx, dy);
     return;
   }
   if (g.mode === "zoom") {
@@ -3247,6 +3485,20 @@ function endGesture(cancel = false) {
   const g = gesture;
   if (!g) return;
   gesture = null;
+  if (g.mode === "pan" || g.mode === "right") {
+    if (panning) finishPan(g.cam, cancel);
+    if (g.mode === "right") {
+      send("endMove");
+      if (!g.moved && !cancel) {
+        if ((g.i?.asset || isCard(g.i) || g.i?.type === "embed") && !selection.has(g.i.id))
+          setSelection([g.i]);
+        menu(g.start, g.i?.asset);
+      }
+    } else if (!cancel && !g.moved && g.shift && g.i && selection.has(g.i.id)) {
+      setSelection(chosen().filter((i) => i !== g.i && (!i.group || i.group !== g.i.group)));
+    }
+    return;
+  }
   if (g.mode === "regroup") {
     g.drop?.node.classList.remove("drop-target");
     if (!cancel && g.moved) commitRegroup(g);
@@ -3255,16 +3507,6 @@ function endGesture(cancel = false) {
   $("ink").width = 1;
   if (g.mode === "titleMove") {
     send("endMove");
-    return;
-  }
-  if (g.mode === "right") {
-    send("endMove");
-    if (!g.moved && !cancel) {
-      if ((g.i?.asset || isCard(g.i) || g.i?.type === "embed") && !selection.has(g.i.id))
-        setSelection([g.i]);
-      // A grouped or multi-selected item still has its own original file.
-      menu(g.start, g.i?.asset);
-    }
     return;
   }
   if (cancel) {
@@ -3490,14 +3732,20 @@ document.onpaste = (e) => {
 function flatten(list, limit, preview = false) {
   return drawLayers(list, limit, preview, false).next().value;
 }
-// Overview GIFs may be showing a 360px proxy. Export and clipboard images must
+// Overview GIFs may be showing a smaller proxy. Export and clipboard images must
 // stay at source resolution, so decode the current logical frame from the
 // original GIF for those players only.
 async function gifExportFrames(list) {
   const frames = new Map();
+  // Sample the entire group before sequentially decoding any originals.
+  const targets = new Map();
   for (const i of list) {
     const p = nodes.get(i.id)?.playback;
-    if (!(p instanceof GifPlayer) || !p.proxyInUse || typeof ImageDecoder !== "function") continue;
+    if (!(p instanceof GifPlayer) || !(p.proxyInUse || p.proxyFrozen) ||
+        typeof ImageDecoder !== "function") continue;
+    targets.set(i, p.times ? frameAt(p.times, p.currentTime) : p.index ?? 0);
+  }
+  for (const [i, index] of targets) {
     try {
       const response = await fetch(src(i));
       if (!response.ok) continue;
@@ -3510,7 +3758,7 @@ async function gifExportFrames(list) {
       });
       await decoder.tracks.ready;
       const count = decoder.tracks.selectedTrack?.frameCount || 1;
-      const frame = await decoder.decode({ frameIndex: clamp(p.index ?? 0, 0, count - 1) });
+      const frame = await decoder.decode({ frameIndex: clamp(index, 0, count - 1) });
       frames.set(i.id, frame.image);
       decoder.close();
     } catch {}
@@ -3684,7 +3932,8 @@ function save(as = false) {
   const data = items.map((i) => {
     const c = nodes.get(i.id).playback;
     if (!c) return i;
-    const savedItem = { ...i, time: c.currentTime, loop: c.loop, rate: c.playbackRate };
+    const time = c instanceof HTMLVideoElement && !c.readyState ? (i.time || 0) : c.currentTime;
+    const savedItem = { ...i, time, loop: c.loop, rate: c.playbackRate };
     if (gif(i)) savedItem.animate = !c.paused;
     else savedItem.muted = c.muted;
     return savedItem;
@@ -3695,6 +3944,13 @@ function save(as = false) {
   });
 }
 function reset() {
+  focusRestore = null;
+  if (panFrame) cancelAnimationFrame(panFrame);
+  panFrame = 0;
+  panning = false;
+  world.style.willChange = "";
+  gesture = null;
+  deferredVideoQueue.length = 0;
   stopAllEmbeds();
   stopAllDirectEmbeds();
   embedAnchor = null;
@@ -3928,7 +4184,7 @@ window.receive = (msg) => {
       saved = msg.pur ? "" : JSON.stringify(items);
       dirty = msg.pur;
       if (msg.pur) fit();
-      render();
+      renderOpenedBoard();
       if (msg.pur) {
         toast(
           "已导入 " +

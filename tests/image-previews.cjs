@@ -173,3 +173,23 @@ test("4K view keeps native pixels when only the margin would overflow", () => {
   assert.equal(r.w,4096);
   assert.ok(app.containsViewport(key,item,rect));
 });
+
+test("a focused 2048 preview bypasses a slow 1024 read without a late downgrade", async () => {
+  const {p,pending,move,paint} = fixture();
+  move(0.07);
+  paint();
+  assert.match(pending[0].img.src, /preview=1024$/);
+  move(0.14);
+  paint();
+  assert.match(pending[1].img.src, /preview=2048$/);
+  move(0.14);
+  paint();
+  assert.equal(pending.length, 2);
+  pending[1].finish();
+  await settle();
+  assert.equal(p.level,2048);
+  pending[0].finish();
+  await settle();
+  assert.deepEqual(p.box.images,[pending[1].img]);
+  assert.equal(p.levels.size,0);
+});

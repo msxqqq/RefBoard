@@ -1331,6 +1331,8 @@ fn run() -> Result<()> {
             let background = req.uri().query().is_some_and(|q| {
                 (q.contains("preview=") && !q.starts_with("preview=window,"))
                     || q.contains("still")
+                    || q.starts_with("proxy=")
+                    || q == "meta"
                     || q.starts_with("vcheck=")
                     || q.starts_with("vprepare=")
             });

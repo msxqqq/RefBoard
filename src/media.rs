@@ -374,13 +374,49 @@ pub(crate) fn gif_timeline(bytes: &[u8]) -> Result<GifTimeline> {
         height,
     })
 }
-fn gif_meta(item: &Media) -> Result<Vec<u8>> {
+// The metadata request and overview encoder use the same frame delays.
+// Hash while reading the timeline so a following cache probe skips a second
+// full source read. Cache only small timelines, never the compressed images.
+pub(crate) fn gif_info(item: &Media) -> Result<(String, Arc<GifTimeline>)> {
+    type Timelines = Mutex<HashMap<String, Arc<GifTimeline>>>;
+    static CACHE: OnceLock<Timelines> = OnceLock::new();
     if item.info.size > 512 * 1024 * 1024 {
         return Err("GIF 过大".into());
     }
-    let mut data = Vec::with_capacity(item.info.size as usize);
-    item.copy(0, item.info.size, &mut data)?;
-    Ok(serde_json::to_vec(&gif_timeline(&data)?)?)
+    let mut data = Vec::new();
+    let key = crate::proxy::image_cache_key(item, &mut data)?;
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(timeline) = cache.lock().unwrap().get(&key).cloned() {
+        return Ok((key, timeline));
+    }
+    if data.is_empty() {
+        item.copy(0, item.info.size, &mut data)?;
+    }
+    let timeline = Arc::new(gif_timeline(&data)?);
+    if timeline.times.len() <= 4096 {
+        let mut entries = cache.lock().unwrap();
+        if entries.len() >= 512 {
+            entries.clear();
+        }
+        entries.insert(key.clone(), timeline.clone());
+    }
+    Ok((key, timeline))
+}
+
+fn gif_meta(item: &Media) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Meta<'a> {
+        #[serde(flatten)]
+        timeline: &'a GifTimeline,
+        bytes: u64,
+        cached: Vec<u32>,
+    }
+    let (key, timeline) = gif_info(item)?;
+    Ok(serde_json::to_vec(&Meta {
+        timeline: &timeline,
+        bytes: item.info.size,
+        cached: crate::proxy::cached_gif_tiers(&key),
+    })?)
 }
 fn byte_range(header: &str, size: u64) -> Option<(u64, u64)> {
     let (start, end) = header.strip_prefix("bytes=")?.split_once('-')?;
@@ -461,9 +497,11 @@ pub fn serve(request: Request<Vec<u8>>, store: &Store) -> Result<Response<Vec<u8
         .get(&id)
         .cloned()
         .ok_or("素材已失效")?;
-    // Low-resolution GIF playback proxy. The UI fetches this once and plays the
-    // cached 360-wide transcode in overviews; the original media is untouched.
-    if let Some(spec) = request.uri().query().and_then(|q| q.strip_prefix("proxy=")) {
+    // Keep legacy 360 responses compatible. Adaptive GIFs share the same
+    // bounded file reads as videos, including HEAD without a body.
+    let query = request.uri().query().unwrap_or("");
+    if query == "proxy=360" {
+        let spec = "360";
         let data = crate::proxy::render(&item, spec)?;
         let response = response
             .header(CONTENT_TYPE, "image/gif")
@@ -476,7 +514,6 @@ pub fn serve(request: Request<Vec<u8>>, store: &Store) -> Result<Response<Vec<u8
     }
     // Probe/generate without transferring a full MP4. The player subsequently
     // uses the same bounded byte-range path as originals, including for seeks.
-    let query = request.uri().query().unwrap_or("");
     if let Some(spec) = query.strip_prefix("vcheck=") {
         let status = crate::proxy::probe_video(&item, spec)?;
         return Ok(response
@@ -488,7 +525,9 @@ pub fn serve(request: Request<Vec<u8>>, store: &Store) -> Result<Response<Vec<u8
         crate::proxy::video_file(&item, spec)?;
         return Ok(response.header(CONTENT_LENGTH, 0).body(Vec::new())?);
     }
-    let item = if let Some(spec) = query.strip_prefix("vproxy=") {
+    let item = if let Some(spec) = query.strip_prefix("proxy=") {
+        Media::from_path(crate::proxy::gif_file(&item, spec)?, id)?
+    } else if let Some(spec) = query.strip_prefix("vproxy=") {
         Media::from_path(crate::proxy::video_file(&item, spec)?, id)?
     } else {
         item

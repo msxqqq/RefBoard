@@ -1,9 +1,9 @@
 //! On-demand low-resolution GIF proxies for overview playback.
 //!
 //! A board with dozens of 1080p GIFs keeps the WebView decoding many more
-//! pixels than the overview actually shows. This module caches 360-wide,
-//! 15 fps, 128-colour transcodes (made with the same FFmpeg the conversion
-//! feature uses) under `%LOCALAPPDATA%\RefBoard\GifProxy-v1`. The cache name
+//! pixels than the overview actually shows. The ladder has a time-sampled
+//! 240px long-edge overview and full-timeline 480+ width tiers. Legacy
+//! 360px previews use a separate directory. The cache name
 //! is the SHA-256 of the source content plus the requested profile, so it
 //! survives `.rboard` id reassignment and deduplicates identical media.
 //!
@@ -37,12 +37,12 @@ use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, Term
 const PROFILE: &str = "360";
 const PROFILE_WIDTH: u32 = 360;
 const FILTER: &str = "fps=15,scale=360:-2:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle";
-/// Adaptive GIF ladder. Unlike the legacy 360-wide 15 fps overview proxy,
-/// these tiers keep the source frame count and delays so zoom handoffs can
-/// cross-fade two resolutions showing the same logical frame.
-pub(crate) const GIF_WIDTHS: &[u32] = &[480, 640, 800, 960, 1200, 1440, 1920, 2560];
+// Only the 240 long-edge overview samples time. The 480+ width tiers
+// retain every source frame for frame-indexed resolution changes.
+const GIF_OVERVIEW: u32 = 240;
+pub(crate) const GIF_WIDTHS: &[u32] = &[GIF_OVERVIEW, 480, 640, 800, 960, 1200, 1440, 1920, 2560];
 const CACHE_LIMIT: u64 = 512 * 1024 * 1024;
-const GIF_LADDER_CACHE_LIMIT: u64 = 512 * 1024 * 1024;
+const GIF_LADDER_CACHE_LIMIT: u64 = 2048 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
 const GIF_LADDER_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) const MAX_GENERATORS: usize = 3;
@@ -157,16 +157,19 @@ fn is_gif(bytes: &[u8]) -> bool {
     bytes.len() > 13 && (bytes.starts_with(b"GIF89a") || bytes.starts_with(b"GIF87a"))
 }
 
-// Inspect the MP4 header without pulling a long proxy into a Vec for each seek.
+// Range reads and concurrent waiters must not materialize a full animation
+// merely to validate its header. A short GIF needs only its first 14 bytes.
 fn valid_cache(path: &Path) -> bool {
-    if path.extension().and_then(|ext| ext.to_str()) != Some("mp4") {
-        return read_cache(path).is_some();
-    }
     let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
-    let mut head = [0; 33];
-    file.read_exact(&mut head).is_ok() && is_mp4(&head)
+    if path.extension().and_then(|ext| ext.to_str()) == Some("mp4") {
+        let mut head = [0; 33];
+        file.read_exact(&mut head).is_ok() && is_mp4(&head)
+    } else {
+        let mut head = [0; 14];
+        file.read_exact(&mut head).is_ok() && is_gif(&head)
+    }
 }
 
 fn read_cache(path: &Path) -> Option<Vec<u8>> {
@@ -925,10 +928,15 @@ fn single_flight(key: &str, path: &Path, build: impl FnOnce() -> Result<()>) -> 
 }
 
 fn ffmpeg_command(input: &Path, output: &Path) -> Command {
-    ffmpeg_command_filtered(input, output, FILTER)
+    ffmpeg_command_filtered(input, output, FILTER, None)
 }
 
-fn ffmpeg_command_filtered(input: &Path, output: &Path, filter: &str) -> Command {
+fn ffmpeg_command_filtered(
+    input: &Path,
+    output: &Path,
+    filter: &str,
+    final_delay: Option<u16>,
+) -> Command {
     let mut command = Command::new(crate::media::ffmpeg());
     // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS: a cold board can start
     // several encoders, and they must not compete with playback or the UI.
@@ -948,8 +956,20 @@ fn ffmpeg_command_filtered(input: &Path, output: &Path, filter: &str) -> Command
             "-i",
         ])
         .arg(input)
-        .args(["-vf", filter, "-loop", "0", "-threads", "2"])
-        .arg(output);
+        .args(["-filter_threads", "2"])
+        .args(["-vf", filter, "-loop", "0", "-threads", "2"]);
+    if let Some(delay) = final_delay {
+        command
+            .args([
+                "-fps_mode",
+                "passthrough",
+                "-enc_time_base",
+                "1:100",
+                "-final_delay",
+            ])
+            .arg(delay.to_string());
+    }
+    command.arg(output);
     command
 }
 
@@ -979,12 +999,18 @@ fn wait_timeout_labeled(child: &mut Child, timeout: Duration, what: &str) -> Res
     }
 }
 
-fn run_ffmpeg(input: &Path, output: &Path, filter: &str, timeout: Duration) -> Result<()> {
+fn run_ffmpeg(
+    input: &Path,
+    output: &Path,
+    filter: &str,
+    timeout: Duration,
+    final_delay: Option<u16>,
+) -> Result<()> {
     // stderr goes to an anonymous file: `-loglevel error` stays small, and a
     // file cannot fill up and block FFmpeg the way an unread pipe would.
     let mut log = tempfile::tempfile()?;
     let log_child = log.try_clone()?;
-    let mut command = ffmpeg_command_filtered(input, output, filter);
+    let mut command = ffmpeg_command_filtered(input, output, filter, final_delay);
     command.stderr(Stdio::from(log_child));
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -1041,7 +1067,24 @@ fn generate(
     cache_path: &Path,
     filter: &str,
     timeout: Duration,
+    overview: bool,
 ) -> Result<()> {
+    let _slot = acquire_slot();
+    let final_delay = if overview {
+        // Keep the first presentation in each 1/15s bucket. FFmpeg normally
+        // repeats the penultimate delay on the last frame, which would drift
+        // against the original clock on every loop (especially long holds).
+        let (_, timeline) = crate::media::gif_info(item)?;
+        let bucket = |time: f64| (time * 15.0 + 0.00001).floor() as u64;
+        let last = bucket(*timeline.times.last().ok_or("GIF 缺少帧")?);
+        let index = timeline.times.partition_point(|t| bucket(*t) < last);
+        if index == 0 && timeline.times.len() > 1 {
+            return Err("GIF 周期过短".into());
+        }
+        Some(((timeline.duration - timeline.times[index]) * 100.0).round() as u16)
+    } else {
+        None
+    };
     fs::create_dir_all(dir)?;
     // Embedded sources (Shared/Board/Bytes/Database) need a real seekable file
     // for FFmpeg; plain File sources can be passed straight through.
@@ -1062,21 +1105,17 @@ fn generate(
         .prefix(TEMP_PREFIX)
         .suffix(".gif")
         .tempfile_in(dir)?;
-    {
-        let _slot = acquire_slot();
-        #[cfg(test)]
-        stats::GENERATED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        run_ffmpeg(input, output.path(), filter, timeout)?;
-    }
-    let bytes = fs::read(output.path())?;
-    if !is_gif(&bytes) {
+    #[cfg(test)]
+    stats::GENERATED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    run_ffmpeg(input, output.path(), filter, timeout, final_delay)?;
+    if !valid_cache(output.path()) {
         return Err("FFmpeg 未生成有效的 GIF 代理".into());
     }
     output.as_file().sync_all()?;
     install(output, cache_path)
 }
 
-/// Return the cached 360-wide GIF proxy for `spec`, generating it on demand.
+/// Return the cached GIF tier, generating it on demand.
 pub fn render(item: &Media, spec: &str) -> Result<Vec<u8>> {
     if item.info.ext != "gif" {
         return Err("仅 GIF 支持低清代理".into());
@@ -1085,7 +1124,7 @@ pub fn render(item: &Media, spec: &str) -> Result<Vec<u8>> {
         return Err("GIF 数据为空".into());
     }
     if spec != PROFILE {
-        return render_gif_ladder(item, spec);
+        return Ok(fs::read(gif_file(item, spec)?)?);
     }
     let width = profile(spec)?;
     let dir = cache_dir().ok_or("GIF 代理缓存目录不可用")?;
@@ -1095,7 +1134,7 @@ pub fn render(item: &Media, spec: &str) -> Result<Vec<u8>> {
         return Ok(bytes);
     }
     single_flight(&key, &cache, || {
-        generate(item, &dir, &cache, FILTER, TIMEOUT)
+        generate(item, &dir, &cache, FILTER, TIMEOUT, false)
     })?;
     read_cache(&cache).ok_or_else(|| "GIF 代理缓存不可用".into())
 }
@@ -1107,27 +1146,51 @@ fn gif_ladder_width(spec: &str) -> Result<u32> {
         .ok_or_else(|| "无效的 GIF 自适应尺寸".into())
 }
 
+pub(crate) fn cached_gif_tiers(key: &str) -> Vec<u32> {
+    let Some(dir) = gif_ladder_cache_dir() else {
+        return Vec::new();
+    };
+    GIF_WIDTHS
+        .iter()
+        .copied()
+        .filter(|w| dir.join(format!("{key}-{w}.gif")).is_file())
+        .collect()
+}
+
 fn gif_ladder_filter(width: u32) -> String {
+    if width == GIF_OVERVIEW {
+        // Select before scaling; do not duplicate frames on slow/variable GIFs.
+        return "select='isnan(prev_selected_t)+gt(floor(t*15+0.00001),floor(prev_selected_t*15+0.00001))',scale=w='min(240,iw)':h='min(240,ih)':force_original_aspect_ratio=decrease:flags=bilinear,split[s0][s1];[s0]palettegen=max_colors=192:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle".into();
+    }
     format!(
         "scale=w='min({width},iw)':h=-2:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
     )
 }
 
-/// Adaptive GIF tier that keeps the source frame count/delays (no fps filter)
-/// so two adjacent tiers display the same frame index at the same time.
-fn render_gif_ladder(item: &Media, spec: &str) -> Result<Vec<u8>> {
+/// The overview and full-timeline tiers have separate content cache keys.
+pub(crate) fn gif_file(item: &Media, spec: &str) -> Result<PathBuf> {
+    if item.info.ext != "gif" || item.info.size == 0 {
+        return Err("GIF 素材无效".into());
+    }
     let width = gif_ladder_width(spec)?;
     let dir = gif_ladder_cache_dir().ok_or("GIF 自适应代理缓存目录不可用")?;
     let key = format!("{}-{width}.gif", hex(&content_hash(item)?));
     let cache = dir.join(&key);
-    if let Some(bytes) = read_cache(&cache) {
-        return Ok(bytes);
+    if valid_cache(&cache) {
+        return Ok(cache);
     }
     let filter = gif_ladder_filter(width);
     single_flight(&key, &cache, || {
-        generate(item, &dir, &cache, &filter, GIF_LADDER_TIMEOUT)
+        generate(
+            item,
+            &dir,
+            &cache,
+            &filter,
+            GIF_LADDER_TIMEOUT,
+            width == GIF_OVERVIEW,
+        )
     })?;
-    read_cache(&cache).ok_or_else(|| "GIF 自适应代理缓存不可用".into())
+    Ok(cache)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1483,6 +1546,8 @@ mod tests {
                 "2",
                 "-i",
                 "in.gif",
+                "-filter_threads",
+                "2",
                 "-vf",
                 FILTER,
                 "-loop",

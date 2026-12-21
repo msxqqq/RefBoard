@@ -86,7 +86,7 @@ function needsPreview(i) {
 function makePreview(node) {
   const box = el("div");
   box.className = "pyramid";
-  node.preview = { box, id: node.dataset.id, level: 0, wanted: 512, flights: new Set() };
+  node.preview = { box, id: node.dataset.id, level: 0, wanted: 512, flights: new Set(), levels: new Set() };
   previewNodes.add(node);
   return box;
 }
@@ -188,7 +188,7 @@ function previewHover(event) {
       return;
     const p = node.preview,
       i = byId(Number(p.id));
-    if (!i || p.loading || !p.small) return;
+    if (!i || p.levels.size || !p.small) return;
     const tier = bridgeSize(i);
     prepareTiles(node, i, true);
     scheduleTiles();
@@ -197,18 +197,18 @@ function previewHover(event) {
     if (key <= p.level || recentImages.has(p.id + ":" + key)) return;
     const image = new Image();
     hoverBusy = true;
-    p.loading = true;
+    p.levels.add(key);
     try {
       image.src = src(i) + "?preview=" + key;
       await image.decode();
       if (previewNodes.has(node)) {
-        if (p.wanted > p.level) showLevel(p, image, key);
+        if (p.wanted > p.level && key > p.level) showLevel(p, image, key);
         else remember(p, key, image);
       }
     } catch {
     } finally {
       hoverBusy = false;
-      p.loading = false;
+      p.levels.delete(key);
       enqueuePreview(node, i);
       pumpPreviews();
     }
@@ -462,14 +462,18 @@ function enqueuePreview(node, i) {
       });
     }
   }
-  if (p.loading || p.queuedLevel === previewBatch) return;
+  if (p.queuedLevel === previewBatch) return;
   const level = !p.small ? p.floor : p.level < p.wanted && p.broken !== p.wanted ? p.wanted : 0;
-  if (!level || p.broken === level) return;
+  if (!level || p.broken === level || p.levels.has(level)) return;
   const cached = takeRecent(p, level);
   if (cached) {
     showLevel(p, cached, level);
     return;
   }
+  // A pending hover/bridge decode need not hold up a sharper wheel target.
+  // Keep at most one extra request, within the same global pixel budget.
+  if (p.levels.size && (p.priority < 10000 || p.levels.size >= 2 ||
+      level <= Math.max(...p.levels))) return;
   p.queuedLevel = previewBatch;
   previewQueueDirty = true;
   previewQueue.push({
@@ -497,8 +501,8 @@ function pumpPreviews() {
     let spec = key;
     if (level) {
       p.queuedLevel = null;
-      if (p.loading) continue;
-      p.loading = true;
+      if (p.levels.has(level) || p.levels.size >= 2 || level <= p.level) continue;
+      p.levels.add(level);
       // Populate both sizes with one source decode on a cold zoom.
       if (!p.skipWarm && level === p.floor && p.wanted > level && p.wanted >= 1024 &&
           media.get(i.asset)?.ext !== "psd" && p.priority >= 10000)
@@ -559,7 +563,7 @@ function pumpPreviews() {
       .finally(() => {
         runningPreviews--;
         decodingPixels -= pixels;
-        if (level) p.loading = false;
+        if (level) p.levels.delete(level);
         else {
           runningRegions--;
           p.flights.delete(key);

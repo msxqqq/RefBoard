@@ -1354,6 +1354,9 @@ fn proxy_ffmpeg_available() -> bool {
 /// Encode a small real animated GIF for proxy tests using the local FFmpeg.
 /// Returns None when FFmpeg cannot run, so the caller can skip the test.
 fn proxy_input_gif(path: &Path, source: &str) -> Option<Vec<u8>> {
+    proxy_input_gif_at_rate(path, source, 24)
+}
+fn proxy_input_gif_at_rate(path: &Path, source: &str, rate: u32) -> Option<Vec<u8>> {
     let status = std::process::Command::new(crate::media::ffmpeg())
         .args([
             "-y",
@@ -1365,7 +1368,7 @@ fn proxy_input_gif(path: &Path, source: &str) -> Option<Vec<u8>> {
             "-i",
             source,
             "-vf",
-            "fps=24,split[s0][s1];[s0]palettegen=max_colors=64[p];[s1][p]paletteuse",
+            &format!("fps={rate},split[s0][s1];[s0]palettegen=max_colors=64[p];[s1][p]paletteuse"),
             "-loop",
             "0",
         ])
@@ -1484,6 +1487,57 @@ fn gif_proxy_rejects_invalid_profiles_and_non_gif() {
         source: Source::Bytes(Arc::new(Vec::new())),
     };
     assert!(proxy::render(&empty, "360").is_err());
+}
+
+#[test]
+fn gif_overview_limits_long_edge_and_preserves_loop_time() -> Result<()> {
+    let _serial = PROXY_TEST_LOCK.lock().unwrap();
+    if !proxy_ffmpeg_available() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    proxy::use_gif_ladder_cache_dir(&dir.path().join("overview"));
+    for (rate, size) in [(24, "960x540"), (30, "360x640"), (6, "320x320")] {
+        let path = dir.path().join(format!("source-{rate}.gif"));
+        let gif = proxy_input_gif_at_rate(
+            &path,
+            &format!("testsrc2=size={size}:rate={rate}:duration=2"),
+            rate,
+        )
+        .ok_or("cannot encode test GIF")?;
+        let item = Media::from_path(path.clone(), 1)?;
+        let (key, source) = media::gif_info(&item)?;
+        let bytes = proxy::render(&item, "240")?;
+        let overview = media::gif_timeline(&bytes)?;
+        assert_eq!(overview.width.max(overview.height), 240);
+        assert_eq!(overview.loops, 0);
+        assert_eq!(overview.duration, source.duration);
+        assert!(overview.times.len() <= (source.duration * 15.0).ceil() as usize);
+        if rate == 6 {
+            assert_eq!(overview.times, source.times);
+        } else {
+            assert!(overview.times.len() < source.times.len());
+        }
+        assert!(proxy::cached_gif_tiers(&key).contains(&240));
+        assert_eq!(proxy::render(&item, "240")?, bytes);
+        assert_eq!(fs::read(path)?, gif);
+        if rate == 24 {
+            let regular = proxy::render(&item, "480")?;
+            let old = media::gif_timeline(&regular)?;
+            eprintln!(
+                "regular {}x{} x{} frames ({} bytes), overview {}x{} x{} frames ({} bytes)",
+                old.width,
+                old.height,
+                old.times.len(),
+                regular.len(),
+                overview.width,
+                overview.height,
+                overview.times.len(),
+                bytes.len()
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -1674,6 +1728,48 @@ fn gif_proxy_concurrent_requests_generate_once() -> Result<()> {
         1,
         "a single leader must run FFmpeg for all concurrent requests"
     );
+    Ok(())
+}
+
+#[test]
+fn gif_hd_tier_supports_bounded_reads_without_regeneration() -> Result<()> {
+    let _serial = PROXY_TEST_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir()?;
+    proxy::use_gif_ladder_cache_dir(dir.path());
+    proxy::reset_stats();
+    let item = Media {
+        info: Info {
+            id: 42,
+            name: "sample.gif".into(),
+            ext: "gif".into(),
+            size: 14,
+        },
+        source: Source::Bytes(Arc::new(b"GIF89a12345678".to_vec())),
+    };
+    let key = proxy::image_cache_key(&item, &mut Vec::new())?;
+    let mut bytes = b"GIF89a".to_vec();
+    let cap = 4 * 1024 * 1024;
+    bytes.resize(cap + 127, 83);
+    bytes[cap] = 99;
+    fs::write(dir.path().join(format!("{key}-960.gif")), &bytes)?;
+    let store = Store::default();
+    store.lock().unwrap().insert(42, item);
+    let req = || Request::builder().uri("/media/42?proxy=960");
+    let head = serve(req().method("HEAD").body(vec![])?, &store)?;
+    assert!(head.body().is_empty());
+    assert_eq!(head.headers()["content-length"], bytes.len().to_string());
+    let first = serve(req().header("range", "bytes=0-").body(vec![])?, &store)?;
+    assert_eq!(first.status(), 206);
+    assert_eq!(first.headers()["content-type"], "image/gif");
+    assert_eq!(first.body(), &bytes[..cap]);
+    let last = serve(
+        req()
+            .header("range", format!("bytes={cap}-"))
+            .body(vec![])?,
+        &store,
+    )?;
+    assert_eq!(last.body(), &bytes[cap..]);
+    assert_eq!(proxy::generations(), 0);
     Ok(())
 }
 
