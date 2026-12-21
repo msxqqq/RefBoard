@@ -461,7 +461,6 @@ pub fn serve(request: Request<Vec<u8>>, store: &Store) -> Result<Response<Vec<u8
         .get(&id)
         .cloned()
         .ok_or("素材已失效")?;
-    let info = &item.info;
     // Low-resolution GIF playback proxy. The UI fetches this once and plays the
     // cached 360-wide transcode in overviews; the original media is untouched.
     if let Some(spec) = request.uri().query().and_then(|q| q.strip_prefix("proxy=")) {
@@ -475,42 +474,26 @@ pub fn serve(request: Request<Vec<u8>>, store: &Store) -> Result<Response<Vec<u8
             response.body(data)?
         });
     }
-    // Low-resolution video playback proxy for small / off-screen promises.
-    // The UI fetches the small cached MP4 as a Blob; the original is untouched.
-    if let Some(spec) = request
-        .uri()
-        .query()
-        .and_then(|q| q.strip_prefix("vproxy="))
-    {
-        let data = crate::proxy::render_video(&item, spec)?;
-        let size = data.len() as u64;
-        let response = response
-            .header(CONTENT_TYPE, "video/mp4")
-            .header(ACCEPT_RANGES, "bytes");
-        if request.method() == "HEAD" {
-            return Ok(response.header(CONTENT_LENGTH, size).body(vec![])?);
-        }
-        if let Some(range) = request.headers().get(RANGE) {
-            let Some((start, len)) = byte_range(range.to_str()?, size) else {
-                return Ok(response
-                    .status(416)
-                    .header(CONTENT_RANGE, format!("bytes */{size}"))
-                    .body(vec![])?);
-            };
-            let first = start as usize;
-            let last = first + len as usize;
-            let body = data[first..last].to_vec();
-            return Ok(response
-                .status(206)
-                .header(
-                    CONTENT_RANGE,
-                    format!("bytes {start}-{}/{size}", start + len - 1),
-                )
-                .header(CONTENT_LENGTH, body.len())
-                .body(body)?);
-        }
-        return Ok(response.header(CONTENT_LENGTH, data.len()).body(data)?);
+    // Probe/generate without transferring a full MP4. The player subsequently
+    // uses the same bounded byte-range path as originals, including for seeks.
+    let query = request.uri().query().unwrap_or("");
+    if let Some(spec) = query.strip_prefix("vcheck=") {
+        let status = crate::proxy::probe_video(&item, spec)?;
+        return Ok(response
+            .header(CONTENT_TYPE, "text/plain")
+            .header(CONTENT_LENGTH, status.len())
+            .body(status.as_bytes().to_vec())?);
     }
+    if let Some(spec) = query.strip_prefix("vprepare=") {
+        crate::proxy::video_file(&item, spec)?;
+        return Ok(response.header(CONTENT_LENGTH, 0).body(Vec::new())?);
+    }
+    let item = if let Some(spec) = query.strip_prefix("vproxy=") {
+        Media::from_path(crate::proxy::video_file(&item, spec)?, id)?
+    } else {
+        item
+    };
+    let info = &item.info;
     // Lightweight GIF timeline: lets the player index frames and time the
     // native/proxy start without downloading and parsing the full GIF in JS.
     if info.ext == "gif" && request.uri().query() == Some("meta") {
@@ -573,6 +556,13 @@ pub fn serve(request: Request<Vec<u8>>, store: &Store) -> Result<Response<Vec<u8
                 .status(416)
                 .header(CONTENT_RANGE, format!("bytes */{size}"))
                 .body(vec![])?);
+        };
+        // Chromium opens every metadata preload with bytes=0-. Limit the
+        // initial burst on dense boards, then retain 4 MiB for streaming.
+        let len = if range == "bytes=0-" && crate::MOVIES.contains(&info.ext.as_str()) {
+            len.min(256 * 1024)
+        } else {
+            len
         };
         response = response.status(206).header(
             CONTENT_RANGE,

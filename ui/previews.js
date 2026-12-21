@@ -3,6 +3,8 @@
 // Request the next resolution before the current one runs out of pixels.
 const previewNodes = new Set();
 let previewQueue = [],
+  previewBatch = 0,
+  previewQueueDirty = false,
   previewTimer,
   runningPreviews = 0,
   decodingPixels = 0;
@@ -40,8 +42,9 @@ function takeRecent(p, key) {
 }
 function forgetPreview(node) {
   const p = node.preview;
+  clearTimeout(p.retryTimer);
   previewNodes.delete(node);
-  focusedNodes.delete(node);
+  activeRegions.delete(node);
   if (hoverNode === node) {
     clearTimeout(hoverTimer);
     hoverNode = hoverPoint = null;
@@ -83,17 +86,16 @@ function needsPreview(i) {
 function makePreview(node) {
   const box = el("div");
   box.className = "pyramid";
-  node.preview = { box, id: node.dataset.id, level: 0, wanted: 512 };
+  node.preview = { box, id: node.dataset.id, level: 0, wanted: 512, flights: new Set() };
   previewNodes.add(node);
   return box;
 }
 // Only assets the user points at or zooms into need new native tile packs.
 // Jobs are bounded so that a large board stays usable during the first pass.
 const prepared = new Map();
-const focusedNodes = new Set();
+const activeRegions = new Set();
 let pendingTiles = [],
   preparing = 0,
-  tileRequests = 0,
   tileTimer;
 function prepareTiles(node, i, interactive = false) {
   if (i.baseW * i.baseH < 16000000 || media.get(i.asset)?.ext === "psd") return;
@@ -121,7 +123,7 @@ function prepareTiles(node, i, interactive = false) {
 function scheduleTiles() {
   clearTimeout(tileTimer);
   if (!pendingTiles.length || preparing || runningPreviews || previewQueue.length) return;
-  tileTimer = setTimeout(pumpTiles, 750);
+  tileTimer = setTimeout(pumpTiles, 220);
 }
 function pumpTiles() {
   if (preparing || runningPreviews || previewQueue.length || !pendingTiles.length) return;
@@ -152,23 +154,10 @@ function pumpTiles() {
 function anticipateZoom(pos) {
   clearTimeout(hoverTimer);
   zoomAnchor = pos;
-  zoomUntil = pos ? performance.now() + 95 : 0;
-  if (!pos) focusedNodes.clear();
+  zoomUntil = pos ? performance.now() + 160 : 0;
 }
-function advanceZoom(pos) {
-  // The wheel handler updates the transform before the next paint. Upgrade
-  // decoded layers in the same turn instead of one animation frame later.
-  for (const node of focusedNodes) {
-    const p = node.preview,
-      i = byId(Number(p.id));
-    if (!i) continue;
-    const [u, v] = localPoint(i, ...toWorld(pos));
-    if (p.focus && Math.abs(p.focus.u - u) * i.baseW < 48 && Math.abs(p.focus.v - v) * i.baseH < 48)
-      useFocusedTile(p, i);
-  }
-}
-// A pointer resting on an image is often the first sign of a wheel zoom.
-// Warm the next level, then a single native region if the pointer stays put.
+// Warm a whole-image bridge on hover. Region requests are driven by the
+// viewport, so the same crop is never decoded by two independent queues.
 let hoverNode = null,
   hoverPoint = null,
   hoverBusy = false;
@@ -186,7 +175,7 @@ function previewHover(event) {
   clearTimeout(hoverTimer);
   if (!node?.preview) return;
   const start = cam.slice();
-  async function warm(detail) {
+  async function warm() {
     if (
       hoverBusy ||
       hoverPoint !== pos ||
@@ -203,20 +192,7 @@ function previewHover(event) {
     const tier = bridgeSize(i);
     prepareTiles(node, i, true);
     scheduleTiles();
-    if (prepared.get(i.asset)?.ready) primeTiles(node, i, pos);
-    if (!detail && tier && Math.max(i.baseW, i.baseH) > 4096 && !p.region)
-      hoverTimer = setTimeout(() => warm(true), 180);
-    if (!detail && p.level !== p.floor) return;
-    if (detail && prepared.get(i.asset)?.ready) return;
-    if (detail) {
-      if (!p.region && !p.noRegion && !runningPreviews && !p.prefetch) {
-        p.predicted = regionUnderPointer(i, pos, p);
-        enqueuePreview(node, i);
-        pumpPreviews();
-        p.predicted = null;
-      }
-      return;
-    }
+    if (p.region || p.detail || p.level !== p.floor) return;
     const key = tier || Math.min(1024, previewSize(Math.max(i.baseW, i.baseH)));
     if (key <= p.level || recentImages.has(p.id + ":" + key)) return;
     const image = new Image();
@@ -237,16 +213,9 @@ function previewHover(event) {
       pumpPreviews();
     }
   }
-  hoverTimer = setTimeout(() => warm(false), 48);
+  hoverTimer = setTimeout(warm, 48);
 }
-let previewsHeld = false,
-  lastPreviewZoom = NaN,
-  previewZoomActiveUntil = 0;
-function beginPreviewZoom() {
-  // Keep applying the world transform during a wheel burst, but let preview
-  // decode/layer work wait until the input pauses.
-  previewZoomActiveUntil = performance.now() + 24;
-}
+let previewsHeld = false;
 function holdPreviews() {
   previewsHeld = true;
   clearTimeout(previewTimer);
@@ -266,36 +235,28 @@ function releasePreviews() {
     }),
   );
 }
+function checkRegion(node, i) {
+  const p = node.preview;
+  p.item = i;
+  if (p.region && !containsViewport(p.regionKey, i, sourceBounds(i))) removeRegion(node);
+}
 function schedulePreviews() {
-  if (previewsHeld) return;
+  // The camera has already moved. Never paint a partial crop, even for one
+  // frame while waiting for a debounced request, or during maximize/restore.
+  for (const node of activeRegions) checkRegion(node, node.preview.item);
+  if (previewsHeld || !previewNodes.size) return;
   clearTimeout(tileTimer);
   clearTimeout(previewTimer);
-  if (!previewNodes.size) return;
-  const now = performance.now();
-  const zoomChanged = cam[2] !== lastPreviewZoom;
-  lastPreviewZoom = cam[2];
-  if (now < previewZoomActiveUntil) {
-    previewTimer = setTimeout(
-      () => refreshPreviews(false),
-      Math.max(2, previewZoomActiveUntil - now + 2),
-    );
-    return;
-  }
-  // Panning keeps the same resolution; the timer below refreshes after it
-  // stops. Only zoom changes need the faster pre-paint refresh.
-  if (!zoomChanged) {
-    previewTimer = setTimeout(() => refreshPreviews(false), 42);
-    return;
-  }
-  // Throttle work during movement, but never wait for the wheel to stop.
-  if (!previewFrame)
+  // Coalesce wheel/pan events without resetting the first request on every tick.
+  if (!previewFrame) {
     previewFrame = requestAnimationFrame((now) => {
       previewFrame = 0;
-      if (!zoomAnchor && now < nextUpdate) return;
+      if (now < nextUpdate || previewsHeld) return;
       nextUpdate = now + 32;
       refreshPreviews(true);
     });
-  previewTimer = setTimeout(() => refreshPreviews(false), 42);
+  }
+  previewTimer = setTimeout(() => refreshPreviews(false), 36);
 }
 function previewSize(px) {
   return px <= 160 ? 160 : px <= 512 ? 512 : px <= 1024 ? 1024 : 2048;
@@ -311,256 +272,129 @@ function sourceBounds(i) {
     ys = corners.map((point) => point[1] * i.baseH);
   return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
 }
-function regionUnderPointer(i, anchor, p, step = 0) {
-  // Always derive the window from the actual viewport footprint. Using the
-  // screen size as a source size breaks as soon as the card is resized: a
-  // tiny card needs many more source pixels to fill the viewport.
-  const [left, top, right, bottom] = sourceBounds(i);
-  const vw = right - left,
-    vh = bottom - top;
-  if (!(vw > 0 && vh > 0)) return "";
-  if (step) {
-    // Fetch the same source window throughout a wheel burst. Align the
-    // origin with the pyramid grid so no level shifts by a fraction of a texel.
-    const span = (dim, limit) =>
-      Math.min(limit, Math.ceil((dim * 1.25) / step) * step);
-    const w = span(vw, i.baseW),
-      h = span(vh, i.baseH);
-    if (vw > w || vh > h || Math.max(w, h) > 4096 * step) return "";
-    const cx = (left + right) / 2,
-      cy = (top + bottom) / 2;
-    const start = (center, n, limit) =>
-      Math.floor(clamp(center - n / 2, 0, limit - n) / step) * step;
-    const x = start(cx, w, i.baseW),
-      y = start(cy, h, i.baseH);
-    return [Math.max(w, h) / step, x, y, w, h].join(",");
-  }
-  const x = Math.max(0, Math.floor(left - vw * 0.25)),
-    y = Math.max(0, Math.floor(top - vh * 0.25));
-  const w = Math.min(i.baseW, Math.ceil(right + vw * 0.25)) - x,
-    h = Math.min(i.baseH, Math.ceil(bottom + vh * 0.25)) - y;
-  const scale = Math.max(i.w / i.baseW, i.h / i.baseH) * cam[2] * devicePixelRatio;
-  const pixels = Math.max(w, h) * scale;
-  const side = pixels > 2048 ? 4096 : previewSize(Math.max(160, pixels));
-  return [side, x, y, w, h].join(",");
+function sourceScale(i) {
+  return Math.max(i.w / i.baseW, i.h / i.baseH) * cam[2] * devicePixelRatio;
 }
-// Load an intermediate and a native window in parallel with the whole-image
-// preview. Keep them decoded until the requested scale reaches each window.
-function primeTiles(node, i, anchor) {
-  const p = node.preview,
-    job = prepared.get(i.asset);
-  if (!job?.ready || !p.small || p.noRegion) return;
-  const base = Math.max(i.baseW, i.baseH);
-  const steps = base > 10000 ? [4, 2, 1] : base > 5200 ? [2, 1] : [1];
-  const [u, v] = localPoint(i, ...toWorld(anchor));
-  if (p.focus && Math.abs(p.focus.u - u) * i.baseW < 48 && Math.abs(p.focus.v - v) * i.baseH < 48)
-    return;
-  if (tileRequests >= 4) return;
-  const focus = (p.focus = { u, v, keys: [] });
-  for (const step of steps) {
-    const key = regionUnderPointer(i, anchor, p, step);
-    if (!key) continue;
-    const [, x, y, w, h] = key.split(",").map(Number);
-    focus.keys.push(key);
-    if (
-      p.regionKey === key ||
-      p.outer?.some((layer) => layer.key === key) ||
-      recentImages.has(p.id + ":" + key)
-    )
-      continue;
-    const load = () => {
-      if (!previewNodes.has(node) || p.focus !== focus || !job.ready || tileRequests >= 4) return;
-      const image = new Image();
-      image.fetchPriority = "high";
-      tileRequests++;
-      image.src = src(i) + "?preview=tile," + [step, x, y, w, h].join(",");
-      image
-        .decode()
-        .then(() => {
-          if (!previewNodes.has(node)) return;
-          remember(p, key, image);
-          if (p.focus === focus && focusedNodes.has(node)) useFocusedTile(p, i);
-        })
-        .catch(() => {
-          job.ready = false;
-        })
-        .finally(() => {
-          tileRequests--;
-        });
-    };
-    const delay = steps.indexOf(step) * 26;
-    if (delay) setTimeout(load, delay);
-    else load();
-  }
+// Region keys use source pixels, including when a card is rotated or flipped.
+// A tile window carries its exact grid step, even for odd-sized edge tiles.
+function regionInfo(key) {
+  const [side, x, y, w, h, step] = key.split(",").map(Number);
+  return { side, x, y, w, h, step, density: step ? 1 / step : Math.min(1, side / Math.max(w, h)) };
 }
-function useFocusedTile(p, i) {
-  if (!p.focus || !p.image) return;
-  const scale = Math.max(i.w / i.baseW, i.h / i.baseH) * cam[2] * devicePixelRatio;
-  const [left, top, right, bottom] = sourceBounds(i);
-  // One focused window is enough now that every key covers the real viewport.
-  // Stacking clipped nested windows left antialias seams at their borders when
-  // zooming back out through a shrunken card.
-  let bestKey = null,
-    bestDensity = -1;
-  if (p.regionKey && coversRegion(p.regionKey, i, left, top, right, bottom)) {
-    bestKey = p.regionKey;
-    bestDensity = density(bestKey);
-  }
-  for (const key of [...p.focus.keys].sort((a, b) => density(b) - density(a))) {
-    const d = density(key);
-    if (d <= bestDensity + 1e-6 || key === p.regionKey) continue;
-    if (!(scale >= d * 0.32 && scale * Math.max(i.baseW, i.baseH) > p.level * 0.85)) continue;
-    if (!coversRegion(key, i, left, top, right, bottom)) continue;
-    if (!recentImages.has(p.id + ":" + key)) continue;
-    bestKey = key;
-    bestDensity = d;
-    break;
-  }
-  if (!bestKey || (bestKey === p.regionKey && !p.outer?.length)) return;
-  const image = bestKey === p.regionKey ? p.region : takeRecent(p, bestKey);
-  if (image) showRegion(p, i, image, bestKey);
-}
-function density(key) {
-  const [side, , , w, h] = key.split(",").map(Number);
-  return side / Math.max(w, h);
-}
-function containsCrop(parent, child) {
-  const [, x, y, w, h] = parent.split(",").map(Number);
-  const [, a, b, c, d] = child.split(",").map(Number);
-  return x <= a && y <= b && x + w >= a + c && y + h >= b + d;
-}
-function coversRegion(key, i, left, top, right, bottom, scale) {
+function containsViewport(key, i, rect, guard = 0) {
   if (!key) return false;
-  const [side, x, y, w, h] = key.split(",").map(Number);
-  if (x > left || y > top || x + w < right || y + h < bottom) return false;
-  const resolution = side / Math.max(w, h);
-  const needed = scale ?? Math.max(i.w / i.baseW, i.h / i.baseH) * cam[2] * devicePixelRatio;
-  return resolution >= Math.min(1, needed) * 0.97;
+  const { x, y, w, h } = regionInfo(key);
+  const [left, top, right, bottom] = rect;
+  return right > left && bottom > top &&
+    (x === 0 || x + guard <= left) && (y === 0 || y + guard <= top) &&
+    (x + w === i.baseW || x + w - guard >= right) &&
+    (y + h === i.baseH || y + h - guard >= bottom);
 }
-function detailRegion(i, px, p, cachedOnly = false) {
-  if (px <= 2048 || Math.max(i.baseW, i.baseH) <= 2048) return null;
-  const corners = [
-    [0, 0],
-    [innerWidth, 0],
-    [0, innerHeight],
-    [innerWidth, innerHeight],
-  ].map((point) => localPoint(i, ...toWorld(point)));
-  const xs = corners.map((point) => point[0] * i.baseW),
-    ys = corners.map((point) => point[1] * i.baseH);
-  const rect = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
-  // A wider layer can already cover the screen while a finer one covers
-  // the focus point. Keep both at rest, including on fractional zooms.
-  for (const k of [
-    p.regionKey,
-    ...(p.outer || []).map((layer) => layer.key),
-    p.inFlight,
-    p.prefetch,
-    p.detail,
-  ]) {
-    if (typeof k === "string" && coversRegion(k, i, ...rect)) return k;
-  }
+function detailRegion(i, p, rect, targeted) {
+  const [left, top, right, bottom] = rect;
+  if (right <= left || bottom <= top) return null;
+  const scale = sourceScale(i);
+  const minDensity = Math.min(1, scale) * 0.97;
+  // Request the next window before panning reaches the previous border.
+  const guard = Math.min(right - left, bottom - top) * 0.05;
+  const reusable = (key) => key && containsViewport(key, i, rect, guard) &&
+    regionInfo(key).density >= minDensity;
+  for (const key of [p.regionKey, p.detail, ...p.flights]) if (reusable(key)) return key;
   for (const entry of recentImages.values()) {
-    if (entry.p === p && typeof entry.key === "string" && coversRegion(entry.key, i, ...rect))
-      return entry.key;
+    if (entry.p === p && typeof entry.key === "string" && reusable(entry.key)) return entry.key;
   }
-  if (cachedOnly) return null;
-  function interval(axis, size) {
-    const values = corners.map((p) => p[axis]);
-    const lo = Math.min(...values),
-      hi = Math.max(...values);
-    const margin = (hi - lo) * 0.25;
-    const left = Math.max(0, Math.floor((lo - margin) * size));
-    const right = Math.min(size, Math.ceil((hi + margin) * size));
-    return [left, right - left];
+  // Align both ends to a stable source grid. Moving the viewport slightly
+  // reuses the same key, and a wheel burst preloads one sharper step.
+  const canTile = media.get(i.asset)?.ext !== "psd";
+  const need = scale * (targeted ? 1.3 : 1);
+  let step = [8, 4, 2, 1].find((d) => d * need <= 1) || 1;
+  function interval(lo, hi, size, step) {
+    const pad = (hi - lo) * 0.18;
+    const grid = 32 * step;
+    const start = Math.max(0, Math.floor((lo - pad) / grid) * grid);
+    const end = Math.min(size, Math.ceil((hi + pad) / grid) * grid);
+    return [start, end - start];
   }
-  const [x, w] = interval(0, i.baseW),
-    [y, h] = interval(1, i.baseH);
-  if (!w || !h) return null;
-  if (prepared.get(i.asset)?.ready) {
-    const scale = Math.max(i.w / i.baseW, i.h / i.baseH) * cam[2] * devicePixelRatio;
-    const step = [8, 4, 2, 1].find((d) => scale * d <= 1) || 1;
-    const l = x - (x % step),
-      t = y - (y % step);
-    const cw = x + w - l,
-      ch = y + h - t;
-    if (Math.max(cw, ch) <= 4096 * step) return [Math.max(cw, ch) / step, l, t, cw, ch].join(",");
+  let [x, w] = interval(left, right, i.baseW, step);
+  let [y, h] = interval(top, bottom, i.baseH, step);
+  // At 4K, keep full detail if only the overscan exceeds the output limit.
+  function fitWindow(lo, hi, size, start, length) {
+    const limit = step * 4096;
+    if (length <= limit || Math.ceil(hi) - Math.floor(lo / step) * step > limit)
+      return [start, length];
+    const center = (lo + hi - limit) / 2;
+    const first = Math.max(0, Math.ceil((hi - limit) / step) * step);
+    const pos = Math.max(first, Math.floor(center / step) * step);
+    return [pos, Math.min(limit, size - pos)];
   }
-  const side = Math.max((i.w * w) / i.baseW, (i.h * h) / i.baseH) * cam[2] * devicePixelRatio;
-  return [side > 2048 ? 4096 : previewSize(side), x, y, w, h].join(",");
+  [x, w] = fitWindow(left, right, i.baseW, x, w);
+  [y, h] = fitWindow(top, bottom, i.baseH, y, h);
+  // A very large viewport can exceed the output limit. Prefer coverage
+  // over a sharper window that would stop halfway across the screen.
+  while (canTile && step < 8 && Math.max(w, h) > 4096 * step) {
+    step *= 2;
+    [x, w] = interval(left, right, i.baseW, step);
+    [y, h] = interval(top, bottom, i.baseH, step);
+  }
+  const span = Math.max(w, h);
+  if (canTile && span <= 4096 * step)
+    return [Math.ceil(span / step), x, y, w, h, step].join(",");
+  const pixels = span * need;
+  return [pixels > 2048 ? 4096 : previewSize(pixels), x, y, w, h].join(",");
 }
-function currentLayers(p) {
-  return p.region ? [...p.outer, { key: p.regionKey, image: p.region }] : [];
-}
-function removeRegion(p) {
-  for (const { key, image } of currentLayers(p)) {
-    image.style.clipPath = "";
-    image.remove();
-    remember(p, key, image);
-  }
-  p.outer = [];
+function removeRegion(node) {
+  const p = node.preview;
+  if (!p.region) return;
+  remember(p, p.regionKey, p.region);
   p.region = p.regionKey = null;
-  if (p.image) p.image.style.clipPath = "";
+  activeRegions.delete(node);
+  p.box.replaceChildren(p.image);
 }
-// Clip a hole in each coarser layer. Overlapping translucent PNG pixels
-// must never be drawn twice. All geometry is relative to the original.
-function compose(p, i, layers) {
-  let previous = p.image,
-    px = 0,
-    py = 0,
-    pw = i.baseW,
-    ph = i.baseH;
-  for (const { key, image } of layers) {
-    const [, x, y, w, h] = key.split(",").map(Number);
-    const l = ((x - px) * 100) / pw + "%",
-      t = ((y - py) * 100) / ph + "%";
-    const r = ((x + w - px) * 100) / pw + "%",
-      b = ((y + h - py) * 100) / ph + "%";
-    previous.style.clipPath =
-      "polygon(evenodd,0 0,100% 0,100% 100%,0 100%,0 0," +
-      [l + " " + t, r + " " + t, r + " " + b, l + " " + b, l + " " + t].join(",") +
-      ")";
-    Object.assign(image.style, {
-      left: (x * 100) / i.baseW + "%",
-      top: (y * 100) / i.baseH + "%",
-      width: (w * 100) / i.baseW + "%",
-      height: (h * 100) / i.baseH + "%",
-      clipPath: "",
-    });
-    previous = image;
-    [px, py, pw, ph] = [x, y, w, h];
+function showRegion(node, image, key) {
+  const p = node.preview, i = p.item;
+  // A decode can finish between the wheel event and the next scheduler pass.
+  // Re-check the live camera before swapping an already decoded image.
+  if (!p.image || !containsViewport(key, i, sourceBounds(i))) {
+    remember(p, key, image);
+    if (p.detail === key) p.detail = null;
+    return;
   }
-  p.outer = layers.slice(0, -1);
-  p.region = previous;
-  p.regionKey = layers.at(-1).key;
-  p.box.replaceChildren(p.image, ...layers.map((layer) => layer.image));
-}
-function showRegion(p, i, image, key) {
-  removeRegion(p);
-  compose(p, i, [{ key, image }]);
+  if (p.region) remember(p, p.regionKey, p.region);
+  const { x, y, w, h } = regionInfo(key);
+  Object.assign(image.style, {
+    left: (x * 100) / i.baseW + "%",
+    top: (y * 100) / i.baseH + "%",
+    width: (w * 100) / i.baseW + "%",
+    height: (h * 100) / i.baseH + "%",
+  });
+  // Exactly one layer: adjacent alpha edges and translucent PNG pixels
+  // cannot be double-blended, and no low/high resolution join is visible.
+  p.region = image;
+  p.regionKey = key;
+  p.retryKey = null;
+  activeRegions.add(node);
+  p.box.replaceChildren(image);
 }
 function showLevel(p, image, level) {
-  if (level < p.level) removeRegion(p);
-  if (p.region) image.style.clipPath = p.image.style.clipPath;
-  if (p.image) p.image.style.clipPath = "";
-  remember(p, p.level, p.image);
+  if (p.image !== image) remember(p, p.level, p.image);
   p.image = image;
   p.level = level;
   if (level === p.floor) p.small = image;
-  if (p.region) p.box.replaceChildren(image, ...currentLayers(p).map((layer) => layer.image));
-  else p.box.replaceChildren(image);
+  if (!p.region) p.box.replaceChildren(image);
 }
 function refreshPreviews(moving = false) {
   if (!moving) clearTimeout(previewTimer);
   previewQueue = [];
+  previewBatch++;
   const anchor = zoomAnchor && performance.now() < zoomUntil ? zoomAnchor : null;
   const z = cam[2],
     ratio = z * devicePixelRatio;
   const current = new Map(items.map((i) => [i.id, i]));
-  focusedNodes.clear();
   for (const node of previewNodes) {
     const i = current.get(Number(node.dataset.id)),
       p = node.preview;
     if (!i) continue;
+    p.item = i;
     const [x, y] = screen([i.x, i.y]);
     const sin = Math.abs(Math.sin(i.angle)),
       cos = Math.abs(Math.cos(i.angle));
@@ -570,7 +404,7 @@ function refreshPreviews(moving = false) {
     const px = Math.max(i.w, i.h) * ratio;
     const targeted =
       anchor && Math.abs(x - anchor[0]) <= rx + 1 && Math.abs(y - anchor[1]) <= ry + 1;
-    prepareTiles(node, i, !!targeted);
+    prepareTiles(node, i, !!targeted || (visible && px > 2048));
     const baseSide = Math.max(i.baseW, i.baseH),
       tier = bridgeSize(i);
     // The overview should cost the same for a gigapixel image as for a
@@ -579,40 +413,18 @@ function refreshPreviews(moving = false) {
       previewNodes.size >= 32 ? 160 : 512,
       previewSize(Math.max(160, px * 2)),
     );
-    const predicted = targeted ? Math.max(1024, px * 2.1) : px * (moving ? 0.74 : 1.05);
+    const predicted = targeted ? Math.max(1024, px * 2.1) : px * (moving ? 0.9 : 1.05);
     p.wanted = visible ? Math.max(p.floor, previewSize(Math.min(predicted, baseSide))) : p.floor;
     if (targeted && tier) p.wanted = Math.max(p.wanted, tier);
-    if (targeted && moving) {
-      primeTiles(node, i, anchor);
-    }
-    if (!visible || (!moving && !targeted)) p.focus = null;
-    // During an active wheel gesture keep exactly one unclipped preview on
-    // screen. Focus tiles stay preloaded in the background and are used when
-    // the latest detail/region is chosen after the gesture settles.
-    p.detail = visible && !moving && !p.noRegion ? detailRegion(i, px, p, false) : null;
-    // Avoid decoding intermediate viewports that fly by during a wheel burst.
-    p.predicted =
-      !prepared.get(i.asset)?.ready &&
-      targeted &&
-      moving &&
-      px > baseSide * 0.25 &&
-      baseSide > 4096 &&
-      !p.noRegion &&
-      !p.detail &&
-      !p.prefetch
-        ? regionUnderPointer(i, anchor, p)
-        : null;
-    if (visible && px > 2048 && baseSide > 2048 && !p.noRegion)
+    const detail = visible && px > 2048 && baseSide > 2048 && !p.noRegion;
+    const rect = detail ? sourceBounds(i) : null;
+    if (p.region && (!detail || !containsViewport(p.regionKey, i, rect))) removeRegion(node);
+    p.detail = detail ? detailRegion(i, p, rect, !!targeted) : null;
+    if (p.detail) {
+      // Keep a decent whole-image fallback for pans, but do not block a crop
+      // on a 2048 bridge that may itself need a full PNG decode.
       p.wanted = Math.max(p.level, tier || 1024);
-    if (!p.detail && p.region) removeRegion(p);
-    if (!moving && p.region) {
-      if (p.regionKey === p.detail && p.outer.length) {
-        const { region, regionKey } = p;
-        removeRegion(p);
-        compose(p, i, [{ image: takeRecent(p, regionKey) || region, key: regionKey }]);
-      }
     }
-    if (!moving) p.focus = null;
     if (p.small && p.level > p.floor && (p.wanted === p.floor || p.level > p.wanted * 2))
       showLevel(p, p.small, p.floor);
     // Long reads are already running in the native pool. Leave the WebView
@@ -622,94 +434,111 @@ function refreshPreviews(moving = false) {
     p.priority = targeted ? 10000 : visible ? Math.min(px, 2000) + weight : -1;
     enqueuePreview(node, i);
   }
-  previewQueue.sort((a, b) => b.priority - a.priority);
   pumpPreviews();
 }
+// Detail work runs independently from whole-image previews. During a burst
+// keep only the latest desired crop behind each in-flight decode.
+let runningRegions = 0;
 function enqueuePreview(node, i) {
   const p = node.preview;
-  if (p.loading || !previewNodes.has(node)) return;
+  if (!previewNodes.has(node) || !i) return;
+  const key = p.detail;
+  const area = i.baseW * i.baseH;
+  const pixels = media.get(i.asset)?.ext === "png" ? Math.min(area, 32000000) : area;
+  // A fast zoom can overtake a slow source decode. Let the newest focused
+  // crop start immediately, within the same global two-window budget.
+  if (p.image && key && key !== p.regionKey && !p.flights.has(key) && !p.noRegion) {
+    const cached = takeRecent(p, key);
+    if (cached) showRegion(node, cached, key);
+    else if (p.queuedRegion !== previewBatch && (!p.flights.size || p.priority >= 10000)) {
+      previewQueueDirty = true;
+      p.queuedRegion = previewBatch;
+      const r = regionInfo(key);
+      const tiled = r.step && prepared.get(i.asset)?.ready;
+      previewQueue.push({
+        node, key, level: 0,
+        pixels: tiled ? r.side ** 2 : pixels,
+        priority: p.priority + 14000,
+      });
+    }
+  }
+  if (p.loading || p.queuedLevel === previewBatch) return;
   const level = !p.small ? p.floor : p.level < p.wanted && p.broken !== p.wanted ? p.wanted : 0;
-  const region = p.detail || p.predicted;
-  const key =
-    level || (region !== p.regionKey && !p.outer?.some((layer) => layer.key === region) && region);
-  if (!key || p.broken === key || p.prefetch === key) return;
-  const speculative = !level && !p.detail;
-  if (speculative && (p.prefetch || recentImages.has(p.id + ":" + key))) return;
-  const cached = takeRecent(p, key);
+  if (!level || p.broken === level) return;
+  const cached = takeRecent(p, level);
   if (cached) {
-    if (level) showLevel(p, cached, level);
-    else showRegion(p, i, cached, key);
-    enqueuePreview(node, i);
+    showLevel(p, cached, level);
     return;
   }
-  // PNG is streamed by WIC. Progressive JPEG can allocate source-sized buffers.
-  const pixels =
-    media.get(i.asset)?.ext === "png" ? Math.min(i.baseW * i.baseH, 32000000) : i.baseW * i.baseH;
+  p.queuedLevel = previewBatch;
+  previewQueueDirty = true;
   previewQueue.push({
-    node,
-    i,
-    key,
-    level,
-    pixels,
-    speculative,
+    node, key: level, level, pixels,
     priority: p.priority + (level === p.floor ? 0 : 3000),
   });
 }
-let predicting = false;
 function pumpPreviews() {
-  while (runningPreviews < previewLimit && previewQueue.length) {
-    // Some progressive JPEG and PNG decoders keep source-sized buffers.
-    // Avoid decoding several hundred-megapixel sources simultaneously.
-    const idx = previewQueue.findIndex(
-      (job) =>
-        !(job.speculative && predicting) &&
-        (!runningPreviews || decodingPixels + job.pixels <= decodeBudget || job.pixels <= 4000000),
-    );
+  if (previewQueueDirty) {
+    previewQueue.sort((a, b) => b.priority - a.priority);
+    previewQueueDirty = false;
+  }
+  while (previewQueue.length) {
+    // Allow a viewport request to bypass a full thumbnail queue. Bound large
+    // decodes and reserve space for a second image when the pointer moves.
+    const idx = previewQueue.findIndex((job) =>
+      (job.level ? runningPreviews < previewLimit + (job.priority >= 10000 ? 1 : 0)
+        : runningRegions < 2) &&
+      (!runningPreviews || decodingPixels + job.pixels <= decodeBudget ||
+        job.pixels <= 4000000 || (!job.level && !runningRegions && job.pixels <= 32000000)));
     if (idx < 0) break;
-    const [{ node, i, key, level, pixels, speculative }] = previewQueue.splice(idx, 1);
-    const p = node.preview;
-    if (!previewNodes.has(node) || p.loading) continue;
-    if (speculative) {
-      predicting = true;
-      p.predicted = null;
-      p.prefetch = key;
-    } else {
+    const [{ node, key, level, pixels }] = previewQueue.splice(idx, 1);
+    const p = node.preview, i = p.item;
+    if (!previewNodes.has(node) || !i) continue;
+    let spec = key;
+    if (level) {
+      p.queuedLevel = null;
+      if (p.loading) continue;
       p.loading = true;
-      p.inFlight = key;
+      // Populate both sizes with one source decode on a cold zoom.
+      if (!p.skipWarm && level === p.floor && p.wanted > level && p.wanted >= 1024 &&
+          media.get(i.asset)?.ext !== "psd" && p.priority >= 10000)
+        spec = level + "&warm=" + p.wanted;
+    } else {
+      p.queuedRegion = null;
+      if (p.flights.has(key) || p.detail !== key || p.regionKey === key) continue;
+      p.flights.add(key);
+      runningRegions++;
+      const { x, y, w, h, step } = regionInfo(key);
+      if (step) spec = "window," + [step, x, y, w, h].join(",");
     }
     runningPreviews++;
     decodingPixels += pixels;
     const image = new Image();
     image.decoding = "async";
-    if (p.priority >= 10000) image.fetchPriority = "high";
-    let spec = key;
-    if (!level && prepared.get(i.asset)?.ready) {
-      const [side, x, y, w, h] = key.split(",").map(Number);
-      const step = Math.max(w, h) / side;
-      if ([1, 2, 4, 8].includes(step)) spec = "tile," + [step, x, y, w, h].join(",");
-    }
+    if (!level || p.priority >= 10000) image.fetchPriority = "high";
     image.src = src(i) + "?preview=" + spec;
-    image
-      .decode()
+    image.decode()
       .then(() => {
         if (!previewNodes.has(node)) return;
         if (level === p.floor || (level && p.wanted > p.level && level > p.level))
           showLevel(p, image, level);
-        else if (!level && p.detail === key) showRegion(p, i, image, key);
-        else remember(p, key, image);
+        else if (!level && p.detail === key) showRegion(node, image, key);
+        else if (!level && p.detail && containsViewport(key, p.item, sourceBounds(p.item)) &&
+            regionInfo(key).density > (p.regionKey ? regionInfo(p.regionKey).density :
+              p.level / Math.max(p.item.baseW, p.item.baseH))) {
+          // A wider request from earlier in this zoom can improve the visible
+          // picture while its finer replacement is still in flight.
+          showRegion(node, image, key);
+        } else remember(p, key, image);
       })
       .catch(() => {
-        if (!previewNodes.has(node)) return;
-        if (spec !== key) {
-          prepared.get(i.asset).ready = false;
-          p.detail = null;
-          schedulePreviews();
+        if (!previewNodes.has(node) || (!level && p.detail !== key)) return;
+        if (level === p.floor && spec !== level) {
+          p.skipWarm = true;
           return;
         }
         p.broken = key;
-        if (speculative && p.detail !== key) return;
         if (level === p.floor) {
-          // A browser-supported image can still lack a WIC decoder.
           media.get(i.asset).noPreview = true;
           node.dataset.asset = "-1";
           render();
@@ -717,21 +546,25 @@ function pumpPreviews() {
           p.noRegion = true;
           p.detail = null;
           p.wanted = 2048;
+          if (p.retryKey !== key) {
+            p.retryKey = key;
+            p.retryTimer = setTimeout(() => {
+              if (!previewNodes.has(node)) return;
+              p.noRegion = false;
+              schedulePreviews();
+            }, 350);
+          }
         }
       })
       .finally(() => {
         runningPreviews--;
         decodingPixels -= pixels;
-        if (speculative) {
-          predicting = false;
-          p.prefetch = null;
-        } else {
-          p.loading = false;
-          p.inFlight = null;
+        if (level) p.loading = false;
+        else {
+          runningRegions--;
+          p.flights.delete(key);
         }
-        enqueuePreview(node, i);
-        if (previewQueue.length && previewQueue.at(-1).node === node)
-          previewQueue.sort((a, b) => b.priority - a.priority);
+        enqueuePreview(node, p.item);
         pumpPreviews();
       });
   }

@@ -405,10 +405,7 @@ function focus(list) {
   }
 }
 function zoom(pos, factor) {
-  if (previewNodes.size) {
-    anticipateZoom(factor > 1 ? pos : null);
-    beginPreviewZoom();
-  }
+  if (previewNodes.size) anticipateZoom(factor > 1 ? pos : null);
   const [x, y] = toWorld(pos);
   cam[2] = clamp(cam[2] * factor, 0.001, 500);
   const [u, v] = toWorld(pos);
@@ -416,7 +413,6 @@ function zoom(pos, factor) {
   cam[1] += y - v;
   focusMode = null;
   view();
-  if (factor > 1 && previewNodes.size) advanceZoom(pos);
 }
 function view() {
   const z = cam[2],
@@ -469,8 +465,12 @@ function settlePlayback() {
   const retention = Math.max(innerWidth, innerHeight) * 0.35;
   const videoCandidates = [];
   const videoWaiting = [];
+  const proxyJobs = [];
+  const itemIndex = new Map(items.map((item) => [item.id, item]));
+  let videoCount = 0;
+  for (const node of nodes.values()) if (node.videoTiers) videoCount++;
   for (const [id, node] of nodes) {
-    const i = byId(id);
+    const i = itemIndex.get(id);
     if (!i) continue;
     // Selected clips stay active (single selection drives the player bar; a
     // multi-selection lets K play/pause every selected video and GIF together).
@@ -507,9 +507,10 @@ function settlePlayback() {
       const visible = itemOnScreen(i, 0);
       const edge = Math.max(i.w, i.h) * cam[2] * devicePixelRatio;
       const fallbackHandoff = !!node.videoHandoff?.fallbackOriginal;
-      const currentWidth = node.videoHandoff && !fallbackHandoff
+      const currentTier = node.videoHandoff && !fallbackHandoff
         ? node.videoHandoff.tier
         : (node.videoTierWidth ?? null);
+      const currentWidth = currentTier === OVERVIEW_TIER ? 640 : currentTier;
       const sourceWidth = node.videoOriginalWidth || i.baseW || 0;
       let desired = null;
       let needWidth = 0;
@@ -518,13 +519,16 @@ function settlePlayback() {
         !selected &&
         node.videoSeen &&
         node.videoOriginalAspect > 0 &&
-        !node.videoProxyFailed &&
-        sourceWidth > VIDEO_TIER_WIDTHS[0]
+        sourceWidth > 0
       ) {
         ladder = VIDEO_TIER_WIDTHS.filter((width) => width < sourceWidth - 1);
-        if (!visible) desired = ladder[0] ?? null;
+        needWidth = visible ? edge * Math.min(1, node.videoOriginalAspect) : 0;
+        // Only reduce temporal detail on small cards in dense boards.
+        // Multi-selection still plays every clip, including off-screen clips.
+        if (videoCount >= 16 && needWidth <= (currentTier === OVERVIEW_TIER ? 360 : 300)) {
+          desired = OVERVIEW_TIER;
+        } else if (!visible) desired = ladder[0] ?? null;
         else {
-          needWidth = edge * Math.min(1, node.videoOriginalAspect);
           // An original used as a cold-tier fallback is provisional: adopt the
           // exact tier as soon as it is ready, without the original-state
           // hysteresis (which normally avoids needless downgrades).
@@ -534,6 +538,19 @@ function settlePlayback() {
               : chooseVideoTierWidth(needWidth, currentWidth, ladder);
         }
       }
+      // Rebuild the pending list each pass. Obsolete pan/zoom targets never
+      // enter a FIFO behind a long transcode. A warm 640 tier can play now.
+      if (desired !== null && currentTier !== desired) {
+        const state = videoTierState(node, desired);
+        if (state.status === "idle" || state.status === "cold") {
+          proxyJobs.push({ i, node, state, visible, size: media.get(i.asset)?.size || 0 });
+        }
+        if (desired === OVERVIEW_TIER && !state.url && node.videoTiers.get(640)?.url &&
+            (currentTier === null || currentWidth >= 640)) desired = 640;
+        else if (state.status === "failed") desired = null;
+      }
+      if (node.videoTiers.get(currentTier)?.status === "failed" && desired !== null &&
+          !node.videoTiers.get(desired)?.url) desired = null;
       if (fallbackHandoff && desired !== null && node.videoTiers.get(desired)?.url) {
         // The exact tier arrived after we began the temporary original:
         // abandon the heavier fallback and go straight to the target tier.
@@ -546,16 +563,13 @@ function settlePlayback() {
         : (node.videoTierWidth ?? null);
       if (desired === effectiveWidth || node.videoHandoff) continue;
       const retryAt = node.videoRetry?.[videoTierKey(desired)] || 0;
-      if (performance.now() < retryAt) {
-        setTimeout(schedulePlaybackSettle, Math.max(60, retryAt - performance.now() + 40));
-        continue;
-      }
+      if (performance.now() < retryAt) continue;
       if (desired !== null) {
-        const st = ensureVideoTier(i, node, desired);
+        const st = videoTierState(node, desired);
         if (!st.url) {
           // The exact tier is still loading/generating. Remember the card as
           // a candidate for an immediately-available larger source below.
-          if (visible && !selected && currentWidth !== null && currentWidth < desired) {
+          if (visible && !selected && desired !== OVERVIEW_TIER && currentWidth !== null && currentWidth < desired) {
             const remaining = VIDEO_TIER_FALLBACK_WAIT - (performance.now() - (st.startedAt || 0));
             if (remaining > 0) {
               // Give a disk-cached tier a moment to arrive; only genuinely
@@ -576,6 +590,7 @@ function settlePlayback() {
       videoCandidates.push({ i, node, tier: desired });
     }
   }
+  pumpVideoProxies(proxyJobs);
   if (!videoCandidates.length && !videoWaiting.length) return;
   const underId = Number(
     document.elementFromPoint(mouse[0], mouse[1])?.closest?.(".item")?.dataset.id,
@@ -717,101 +732,92 @@ function chooseVideoTierWidth(needWidth, currentWidth, widths) {
   if (candidate > currentWidth) return candidate;
   return needWidth <= candidate / VIDEO_TIER_DOWNGRADE ? candidate : currentWidth;
 }
-function ensureVideoTier(i, node, width) {
+const OVERVIEW_TIER = "overview";
+// These counters only bound background disk/encoder work. They do not gate play().
+let videoChecks = 0, videoBuilds = 0;
+function videoTierState(node, width) {
   let st = node.videoTiers.get(width);
   if (!st) {
-    st = { width, status: "idle", url: null, controller: null, failed: false };
+    st = { width, status: "idle", url: null, startedAt: performance.now(), failures: 0 };
     node.videoTiers.set(width, st);
   }
-  node.videoProxy = st;
-  if (
-    node.videoProxyFailed ||
-    st.url ||
-    st.failed ||
-    st.status === "loading" ||
-    st.status === "disposed"
-  )
-    return st;
-  if (!node.isConnected || nodes.get(i.id) !== node) return st;
-  st.status = "loading";
-  st.startedAt = performance.now();
+  return st;
+}
+function markTierReady(i, st) {
+  // Leave the file on disk. WebView requests byte ranges as it plays/seeks.
+  st.url = src(i) + "?vproxy=" + st.width;
+  st.status = "ready";
+}
+function retryVideoTier(node, st) {
+  st.url = null;
+  st.status = "failed";
+  clearTimeout(st.retryTimer);
+  // A broken source/absent FFmpeg should not create an infinite transcode loop.
+  if (++st.failures > 2) return;
+  st.retryTimer = setTimeout(() => {
+    if (st.status !== "failed" || !node.isConnected) return;
+    st.status = "idle";
+    st.startedAt = performance.now();
+    schedulePlaybackSettle();
+  }, st.failures === 1 ? 15000 : 60000);
+}
+async function runVideoProxyJob({ i, node, state: st }, build) {
   const controller = new AbortController();
   st.controller = controller;
-  fetch(src(i) + "?vproxy=" + width, { signal: controller.signal })
-    .then((response) => {
-      if (!response.ok) throw new Error("视频代理不可用");
-      return response.blob();
-    })
-    .then((blob) => {
-      if (
-        !node.isConnected ||
-        nodes.get(i.id) !== node ||
-        node.videoTiers.get(width) !== st ||
-        st.status !== "loading"
-      )
-        return;
-      if (!blob || !blob.size) throw new Error("视频代理为空");
-      st.url = URL.createObjectURL(blob);
-      st.controller = null;
-      st.status = "ready";
-      schedulePlaybackSettle();
-    })
-    .catch(() => {
-      if (node.videoTiers.get(width) !== st || st.status === "disposed") return;
-      if (st.controller === controller) st.controller = null;
-      if (st.status === "loading") {
-        st.status = "failed";
-        st.failed = true;
-        node.videoProxyFailed = true;
+  st.status = "loading";
+  if (build) videoBuilds++;
+  else videoChecks++;
+  const live = () => node.isConnected && nodes.get(i.id) === node &&
+    node.videoTiers.get(st.width) === st && st.controller === controller;
+  try {
+    const response = await fetch(src(i) + (build ? "?vprepare=" : "?vcheck=") + st.width,
+      { signal: controller.signal });
+    if (!response.ok) throw new Error("视频代理不可用");
+    const result = build ? "ready" : await response.text();
+    if (!live()) return;
+    if (result === "ready") markTierReady(i, st);
+    else {
+      st.status = "cold";
+      if (result === "640") {
+        const warm = videoTierState(node, 640);
+        if (warm.status === "idle" || warm.status === "cold") markTierReady(i, warm);
       }
-      schedulePlaybackSettle();
-    });
-  return st;
+    }
+  } catch {
+    if (live()) retryVideoTier(node, st);
+  } finally {
+    if (st.controller === controller) st.controller = null;
+    if (build) videoBuilds--;
+    else videoChecks--;
+    schedulePlaybackSettle();
+  }
+}
+function pumpVideoProxies(jobs) {
+  if (!jobs.length) return;
+  jobs.sort((a, b) => Number(b.visible) - Number(a.visible) ||
+    Number(a.node.playback.paused) - Number(b.node.playback.paused) || a.size - b.size);
+  for (const job of jobs) {
+    if (job.state.status === "idle" && videoChecks < 3) runVideoProxyJob(job, false);
+    else if (job.state.status === "cold" && videoBuilds < 1) runVideoProxyJob(job, true);
+    if (videoChecks >= 3 && videoBuilds >= 1) break;
+  }
 }
 function disposeVideoProxy(node) {
   if (node?.videoHandoff) cancelVideoHandoff(node, node.videoHandoff);
   if (!node) return;
-  const states = node.videoTiers ? [...node.videoTiers.values()] : [];
-  if (node.videoProxy && !states.includes(node.videoProxy)) states.push(node.videoProxy);
-  for (const st of states) {
-    if (st.controller) {
-      try {
-        st.controller.abort();
-      } catch {}
-      st.controller = null;
-    }
-    if (st.url) {
-      try {
-        URL.revokeObjectURL(st.url);
-      } catch {}
-      st.url = null;
-    }
+  for (const st of node.videoTiers?.values() || []) {
+    clearTimeout(st.retryTimer);
+    clearTimeout(st.fallbackTimer);
+    st.controller?.abort();
+    st.controller = null;
     st.status = "disposed";
+    st.url = null;
   }
   node.videoProxyActive = false;
 }
 function failVideoProxy(node) {
-  if (!node) return;
-  node.videoProxyFailed = true;
-  for (const st of node.videoTiers?.values() || []) {
-    if (st.status === "loading") {
-      try {
-        st.controller?.abort();
-      } catch {}
-      st.controller = null;
-    }
-  }
-  const st = node.videoProxy;
-  if (st) {
-    st.failed = true;
-    if (st.status !== "disposed") st.status = "failed";
-    if (st.url) {
-      try {
-        URL.revokeObjectURL(st.url);
-      } catch {}
-      st.url = null;
-    }
-  }
+  const st = node.videoTiers.get(node.videoTierWidth);
+  if (st) retryVideoTier(node, st);
 }
 function videoHandoffLive(i, node, h) {
   return (
@@ -1027,7 +1033,7 @@ function stashOriginalVideo(node, video) {
     if (oldest.node.videoOriginalStash === oldest.video) oldest.node.videoOriginalStash = null;
     const url = oldest.video.currentSrc;
     disposeOriginalVideoStash(oldest.video);
-    startOriginalMeta(oldest.node, url);
+    if (oldest.node.videoTierWidth !== OVERVIEW_TIER) startOriginalMeta(oldest.node, url);
   }
 }
 function takeOriginalVideoStash(node) {
@@ -1156,6 +1162,31 @@ function startVideoHandoff(i, node, tier) {
   });
   return true;
 }
+function hasVideoPicture(video) {
+  return !video.error && !video.seeking && video.readyState >= 2 &&
+    video.videoWidth > 0 && video.videoHeight > 0;
+}
+async function swapAtPlayhead(i, node, h) {
+  const { active, standby, signal } = h;
+  if (!videoHandoffLive(i, node, h)) return;
+  if (!standby.paused) standby.pause();
+  const time = active.currentTime || 0;
+  const target = Number.isFinite(standby.duration) && standby.duration > 0
+    ? Math.min(time, Math.max(0, standby.duration - 0.02)) : time;
+  const seek = standby.seeking || Math.abs(standby.currentTime - target) > 0.001;
+  const frame = seek || !hasVideoPicture(standby) ? armVideoFrame(standby, signal) : null;
+  try {
+    if (seek) standby.currentTime = target;
+    await awaitVideoEvent(standby, ["loadeddata", "seeked", "canplay", "playing"],
+      signal, VIDEO_HANDOFF_FRAME_TIMEOUT, () => hasVideoPicture(standby));
+    if (frame) await frame.promise;
+  } finally {
+    frame?.cancel();
+  }
+  if (!videoHandoffLive(i, node, h)) return;
+  h.fastWaitMs = Math.round(performance.now() - h.started);
+  finalizeVideoHandoff(i, node, h);
+}
 async function prepareVideoHandoff(i, node, h) {
   const { active, standby, signal } = h;
   await awaitVideoEvent(
@@ -1168,50 +1199,10 @@ async function prepareVideoHandoff(i, node, h) {
   if (!videoHandoffLive(i, node, h)) return;
   h.metadataMs = Math.round(performance.now() - h.started);
   if (!standby.videoWidth || !standby.videoHeight) throw new Error("视频源没有有效画面");
-  if (h.fastUpgrade) {
-    // Zooming in is latency-sensitive: waiting for two decoders to present the
-    // exact same timestamp can cost 1-2 s. Give the sharper layer only a short
-    // load/seek budget, then hard-cut at the current playhead. Old proxy keeps
-    // drawing until this swap; the heavier layer takes over as soon as ready.
-    const deadline = h.started + 250;
-    const playing = h.forcePlaying || (!active.paused && !active.ended);
-    standby.loop = active.loop;
-    standby.defaultPlaybackRate = standby.playbackRate = active.playbackRate || 1;
-    standby.volume = active.volume;
-    if (!standby.paused) standby.pause();
-    const setTarget = () => {
-      const duration = Number.isFinite(standby.duration) ? standby.duration : 0;
-      const time = active.currentTime || 0;
-      const target = duration > 0 ? Math.min(time, Math.max(0, duration - 0.02)) : time;
-      try {
-        standby.currentTime = target;
-      } catch {}
-    };
-    setTarget();
-    const remaining = deadline - performance.now();
-    if (remaining > 0) {
-      try {
-        await awaitVideoEvent(
-          standby,
-          ["seeked", "canplay", "loadeddata"],
-          signal,
-          remaining,
-          () => !standby.seeking && standby.readyState >= 2,
-        );
-      } catch (error) {
-        if (signal.aborted || !videoHandoffLive(i, node, h)) return;
-        // Budget exhausted: still hard-cut below so the sharper layer can load
-        // immediately without waiting on the frame-locked alignment path.
-      }
-    }
-    if (!videoHandoffLive(i, node, h)) return;
-    h.fastWaitMs = Math.round(performance.now() - h.started);
-    if (playing) setTarget();
-    h.forcePlaying = playing;
-    h.alignedPlaying = playing;
-    h.recovered = true;
-    finalizeVideoHandoff(i, node, h);
-    return;
+  if (h.fastUpgrade || h.tier === OVERVIEW_TIER) {
+    // A 15 fps overview and a 60 fps source cannot align every frame.
+    // Wait for the final seek to present a frame, without pausing the old layer.
+    return swapAtPlayhead(i, node, h);
   }
   let synced = false;
   for (let attempt = 0; attempt < VIDEO_HANDOFF_ATTEMPTS && !synced; attempt++) {
@@ -1428,34 +1419,10 @@ function releaseVideoHandoffSlot(node, h) {
   videoHandoffSlots = Math.max(0, videoHandoffSlots - 1);
   schedulePlaybackSettle();
 }
-function pruneVideoTiers(node) {
-  if (!node?.videoTiers) return;
-  const keep = new Set();
-  if (node.videoTierWidth !== null && node.videoTierWidth !== undefined)
-    keep.add(node.videoTierWidth);
-  if (node.videoHandoff?.tier !== null && node.videoHandoff?.tier !== undefined)
-    keep.add(node.videoHandoff.tier);
-  if (node.videoProxy?.width !== undefined) keep.add(node.videoProxy.width);
-  if (node.videoRecentTiers) for (const width of node.videoRecentTiers) keep.add(width);
-  for (const [width, st] of node.videoTiers) {
-    if (keep.has(width)) continue;
-    if (st.status === "loading") {
-      try {
-        st.controller?.abort();
-      } catch {}
-      st.controller = null;
-    }
-    if (st.url) {
-      try {
-        URL.revokeObjectURL(st.url);
-      } catch {}
-      st.url = null;
-    }
-    if (st.status !== "disposed") st.status = "idle";
-  }
-}
 function finalizeVideoHandoff(i, node, h) {
   if (h.closed) return;
+  // Also guard the end of a fade: the user may have scrubbed during it.
+  if (!hasVideoPicture(h.standby)) throw new Error("等待视频画面超时");
   logVideoHandoff({
     id: i.id,
     tier: h.tier,
@@ -1501,13 +1468,9 @@ function finalizeVideoHandoff(i, node, h) {
   node.playback = standby;
   node.videoTierWidth = h.tier;
   node.videoFallbackOriginal = h.tier === null && !!h.fallbackOriginal;
-  if (h.tier !== null) {
-    const recent = node.videoRecentTiers || [];
-    node.videoRecentTiers = [h.tier, ...recent.filter((width) => width !== h.tier)].slice(0, 3);
-  }
   node.videoSourceKind = h.tier === null ? "original" : "proxy";
   node.videoProxyActive = h.tier !== null;
-  if (h.tier !== null) node.videoProxy = node.videoTiers.get(h.tier) || node.videoProxy;
+  if (h.tier !== null) node.videoTiers.get(h.tier).failures = 0;
   node.videoHandoff = null;
   if (node.videoRetry) delete node.videoRetry[videoTierKey(h.tier)];
   h.controller.abort();
@@ -1520,7 +1483,6 @@ function finalizeVideoHandoff(i, node, h) {
     syncPlayer();
   }
   if (resume && standby.paused) standby.play().catch(() => {});
-  pruneVideoTiers(node);
   schedulePlaybackSettle();
 }
 function cancelVideoHandoff(node, h) {
@@ -1553,9 +1515,9 @@ function cancelVideoHandoff(node, h) {
   } catch {}
   standby.remove();
   releaseVideoHandoffSlot(node, h);
-  pruneVideoTiers(node);
 }
 function videoTierRank(tier) {
+  if (tier === OVERVIEW_TIER) return -1;
   if (tier === null || tier === undefined) return VIDEO_TIER_WIDTHS.length;
   const index = VIDEO_TIER_WIDTHS.indexOf(tier);
   return index < 0 ? VIDEO_TIER_WIDTHS.length : index;
@@ -1583,69 +1545,24 @@ function failVideoHandoff(i, node, h, error) {
     standbyTime: h.standbyTime,
     error: String(error?.message || error),
   });
-  if (h.tier !== null) {
-    const message = String(error?.message || error);
-    if (
-      /超时|对齐/.test(message) &&
-      h.standby &&
-      h.standby.videoWidth > 0 &&
-      h.standby.readyState >= 1
-    ) {
-      // The proxy is loaded but the GPU-saturated original cannot rendezvous
-      // on an exact frame. Fall back to a direct swap at the same playhead:
-      // keep every other video running, release only this original, and let
-      // the already-loaded 640p layer resume playback immediately. This is
-      // what makes zooming out actually drop the heavy 4K decoders.
-      h.recovered = true;
-      h.attempts++;
-      h.forcePlaying = h.forcePlaying || (!h.active.paused && !h.active.ended);
-      const standbyDuration = Number.isFinite(h.standby.duration) ? h.standby.duration : 0;
-      const time = h.active.currentTime || 0;
-      const target =
-        standbyDuration > 0 ? Math.min(time, Math.max(0, standbyDuration - 0.02)) : time;
-      try {
-        h.standby.currentTime = target;
-      } catch {}
-      logVideoHandoff({
-        id: i.id,
-        tier: h.tier,
-        ok: false,
-        fallbackSwap: true,
-        attempts: h.attempts,
-        drift: h.lastDrift,
-        error: message,
-      });
-      finalizeVideoHandoff(i, node, h);
-      return;
-    }
-    if (/超时/.test(String(error?.message || error))) {
-      // A valid proxy can miss its frame deadline while a busy GPU is still
-      // decoding many originals. Keep the card playing; retry this tier later
-      // instead of permanently disabling it (and never pause the originals).
-      const retryTier = h.tier;
-      cancelVideoHandoff(node, h);
-      if (!node.videoRetry) node.videoRetry = {};
-      node.videoRetry[videoTierKey(retryTier)] = performance.now() + 3000;
-      setTimeout(schedulePlaybackSettle, 3100);
-      return;
-    }
-    node.videoProxyFailed = true;
-    const st = node.videoTiers?.get(h.tier);
-    if (st) {
-      st.failed = true;
-      if (st.status !== "disposed") st.status = "failed";
-      if (st.url) {
-        try {
-          URL.revokeObjectURL(st.url);
-        } catch {}
-        st.url = null;
-      }
-      node.videoProxy = st;
-    }
+  const transient = /超时|对齐/.test(String(error?.message || error));
+  if (transient && h.tier !== null && h.tier !== OVERVIEW_TIER &&
+      !h.recovered && !h.fastUpgrade && hasVideoPicture(h.standby)) {
+    // A loaded proxy can miss exact PTS alignment. One final seek is safe
+    // only if we wait for its picture, and never cut on metadata alone.
+    h.recovered = true;
+    swapAtPlayhead(i, node, h).catch((next) => {
+      if (!h.closed) failVideoHandoff(i, node, h, next);
+    });
+    return;
+  }
+  if (transient || h.tier === null) {
+    const delay = h.tier === null ? 5000 : 3000;
+    node.videoRetry[videoTierKey(h.tier)] = performance.now() + delay;
+    setTimeout(schedulePlaybackSettle, delay + 100);
   } else {
-    if (!node.videoRetry) node.videoRetry = {};
-    node.videoRetry.original = performance.now() + 5000;
-    setTimeout(schedulePlaybackSettle, 5100);
+    const st = node.videoTiers.get(h.tier);
+    if (st) retryVideoTier(node, st);
   }
   cancelVideoHandoff(node, h);
 }
@@ -2355,8 +2272,6 @@ function makeNode(i) {
     }
     if (isVideo) {
       node.videoTiers = new Map();
-      node.videoProxy = null;
-      node.videoProxyFailed = false;
       node.videoTierWidth = null;
       node.videoFallbackOriginal = false;
       node.videoProxyActive = false;
@@ -2366,7 +2281,6 @@ function makeNode(i) {
       node.videoOriginalAspect = 0;
       node.videoOriginalWidth = 0;
       node.videoRetry = {};
-      node.videoRecentTiers = [];
       content.playsInline = true;
       content.preload = "metadata";
       content.muted = i.muted ?? prefs.mute;
@@ -2494,6 +2408,7 @@ function makeNode(i) {
   return node;
 }
 function place(i, node) {
+  if (node.preview) checkRegion(node, i);
   Object.assign(node.style, {
     left: i.x - i.w / 2 + "px",
     top: i.y - i.h / 2 + "px",

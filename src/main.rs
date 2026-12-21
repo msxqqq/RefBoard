@@ -1328,10 +1328,12 @@ fn run() -> Result<()> {
         .with_browser_accelerator_keys(false)
         .with_asynchronous_custom_protocol("board".into(), move |_, req, responder| {
             let media = media.clone();
-            let background = req
-                .uri()
-                .query()
-                .is_some_and(|q| q.contains("preview=") || q.contains("still"));
+            let background = req.uri().query().is_some_and(|q| {
+                (q.contains("preview=") && !q.starts_with("preview=window,"))
+                    || q.contains("still")
+                    || q.starts_with("vcheck=")
+                    || q.starts_with("vprepare=")
+            });
             thread::spawn(move || {
                 if background {
                     // Thumbnails, previews and PSD stills can decode very large

@@ -57,8 +57,8 @@ const TEMP_PREFIX: &str = ".tmp-";
 // H.264, while this tier uses the GPU video decoder. Keep legacy 480 files
 // addressable so the existing cache can still be trimmed after upgrading.
 pub(crate) const VIDEO_WIDTHS: &[u32] = &[480, 640, 800, 960, 1200, 1440, 1920, 2560];
-const VIDEO_CACHE_LIMIT: u64 = 512 * 1024 * 1024;
-const VIDEO_TIMEOUT: Duration = Duration::from_secs(120);
+const VIDEO_CACHE_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+const VIDEO_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[cfg(test)]
 static CACHE_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -157,6 +157,18 @@ fn is_gif(bytes: &[u8]) -> bool {
     bytes.len() > 13 && (bytes.starts_with(b"GIF89a") || bytes.starts_with(b"GIF87a"))
 }
 
+// Inspect the MP4 header without pulling a long proxy into a Vec for each seek.
+fn valid_cache(path: &Path) -> bool {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("mp4") {
+        return read_cache(path).is_some();
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0; 33];
+    file.read_exact(&mut head).is_ok() && is_mp4(&head)
+}
+
 fn read_cache(path: &Path) -> Option<Vec<u8>> {
     let bytes = fs::read(path).ok()?;
     let ok = if path.extension().and_then(|ext| ext.to_str()) == Some("mp4") {
@@ -205,6 +217,24 @@ pub(crate) fn portable_files(media: &[Media]) -> Vec<PortableProxyFile> {
         let Some((dir, kind, widths, suffix)) = cache else {
             continue;
         };
+        // Keep overview proxies distinct from the frame-accurate 640 tier.
+        if is_video {
+            let path = dir.join(format!("{hash}-overview.mp4"));
+            if let Ok(meta) = fs::metadata(&path) {
+                let size = meta.len();
+                if meta.is_file() && size > 32 && total.saturating_add(size) <= EMBEDDED_PROXY_LIMIT
+                {
+                    total += size;
+                    out.push(PortableProxyFile {
+                        kind: "overview",
+                        hash: hash.clone(),
+                        width: 640,
+                        path,
+                        size,
+                    });
+                }
+            }
+        }
         for &width in widths {
             if is_video && width < 640 {
                 continue;
@@ -251,6 +281,7 @@ pub(crate) fn restore_embedded_proxy(
         return Ok(false);
     }
     let (dir, suffix) = match kind {
+        "overview" if width == 640 => (video_cache_dir(), "mp4"),
         "video" if VIDEO_WIDTHS.contains(&width) => (video_cache_dir(), "mp4"),
         "gif" if GIF_WIDTHS.contains(&width) => (gif_ladder_cache_dir(), "gif"),
         _ => return Ok(false),
@@ -258,8 +289,13 @@ pub(crate) fn restore_embedded_proxy(
     let Some(dir) = dir else {
         return Ok(false);
     };
-    let path = dir.join(format!("{hash}-{width}.{suffix}"));
-    if read_cache(&path).is_some() {
+    let profile = if kind == "overview" {
+        kind.to_owned()
+    } else {
+        width.to_string()
+    };
+    let path = dir.join(format!("{hash}-{profile}.{suffix}"));
+    if valid_cache(&path) {
         return Ok(false);
     }
     fs::create_dir_all(&dir)?;
@@ -492,6 +528,28 @@ fn hash_owner(item: &Media) -> Option<Owner> {
 /// milliseconds; repeated proxy requests (and the UI's warm-cache race) should
 /// only pay for reading the small cached proxy, not re-hashing the source.
 fn content_hash(item: &Media) -> Result<[u8; 32]> {
+    content_hash_for(item, None)
+}
+
+fn content_hash_for(item: &Media, token: Option<u64>) -> Result<[u8; 32]> {
+    memoized_hash(item, || hash_content(item, token))
+}
+
+// Thumbnail and tile files share the content key. On a cold lookup, keep the
+// input for WIC. On subsequent lookups, avoid reading the source at all.
+pub(crate) fn image_cache_key(item: &Media, input: &mut Vec<u8>) -> Result<String> {
+    let digest = memoized_hash(item, || {
+        input.clear();
+        input.reserve_exact(usize::try_from(item.info.size)?);
+        item.copy(0, item.info.size, &mut *input)?;
+        let mut hash = Sha256::new()?;
+        hash.update(input)?;
+        hash.finish()
+    })?;
+    Ok(hex(&digest))
+}
+
+fn memoized_hash(item: &Media, compute: impl FnOnce() -> Result<[u8; 32]>) -> Result<[u8; 32]> {
     let key = hash_key(item);
     if let Some(key) = &key {
         let cached = {
@@ -505,7 +563,7 @@ fn content_hash(item: &Media) -> Result<[u8; 32]> {
             return Ok(digest);
         }
     }
-    let digest = hash_content(item)?;
+    let digest = compute()?;
     if let Some(key) = key {
         let mut cache = hash_cache().lock().unwrap();
         if cache.len() > 2048 {
@@ -522,11 +580,14 @@ fn content_hash(item: &Media) -> Result<[u8; 32]> {
     Ok(digest)
 }
 
-fn hash_content(item: &Media) -> Result<[u8; 32]> {
+fn hash_content(item: &Media, token: Option<u64>) -> Result<[u8; 32]> {
     let mut sha = Sha256::new()?;
     let mut buffer = Vec::with_capacity(256 * 1024);
     let mut offset = 0u64;
     while offset < item.info.size {
+        if token.is_some_and(generation_cancelled) {
+            return Err("视频代理生成已取消".into());
+        }
         let len = (item.info.size - offset).min(256 * 1024) as usize;
         buffer.clear();
         item.copy(offset, len as u64, &mut buffer)?;
@@ -637,15 +698,11 @@ fn is_video_cache_name(name: &str) -> bool {
     let Some((hash, profile)) = stem.rsplit_once('-') else {
         return false;
     };
-    let Ok(width) = profile.parse::<u32>() else {
-        return false;
-    };
     hash.len() == 64
         && hash
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        && VIDEO_WIDTHS.contains(&width)
-        && width.to_string() == profile
+        && (profile == "overview" || video_profile(profile).is_ok())
 }
 
 fn trim_video_dir(dir: &Path, limit: u64) {
@@ -720,11 +777,8 @@ impl Drop for Slot {
     }
 }
 
-/// Video transcodes share the file-scoped slots above so GIF generation still
-/// gets its own workers, but at most one video FFmpeg runs at a time. A
-/// hardware-decoded 4K60 HEVC proxy job alone can occupy the GPU decoder and
-/// make canvas pan/zoom janky, so background jobs use the CPU decoder plus the
-/// hardware encoder; one worker keeps that CPU cost bounded.
+/// A single background worker owns extraction and encoding. Playback and
+/// cache reads do not acquire this slot.
 const MAX_VIDEO_GENERATORS: usize = 1;
 static VIDEO_SLOTS: Mutex<usize> = Mutex::new(0);
 static VIDEO_SLOT_READY: Condvar = Condvar::new();
@@ -805,7 +859,7 @@ fn flights() -> &'static Mutex<HashMap<String, Arc<Flight>>> {
 }
 
 fn single_flight(key: &str, path: &Path, build: impl FnOnce() -> Result<()>) -> Result<()> {
-    if read_cache(path).is_some() {
+    if valid_cache(path) {
         return Ok(());
     }
     let (flight, leader) = {
@@ -853,7 +907,7 @@ fn single_flight(key: &str, path: &Path, build: impl FnOnce() -> Result<()>) -> 
     // Another flight (or instance) may have filled the cache between the
     // initial check and this thread claiming leadership.
     let outcome = if path.exists() {
-        if read_cache(path).is_some() {
+        if valid_cache(path) {
             Ok(())
         } else {
             // A corrupt cache entry must not be served or preserved.
@@ -970,7 +1024,7 @@ fn install(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
                 Ok(()) => Ok(()),
                 Err(rename_error) => {
                     let _ = fs::remove_file(&temp_path);
-                    if read_cache(path).is_some() {
+                    if valid_cache(path) {
                         Ok(())
                     } else {
                         Err(rename_error.into())
@@ -1109,10 +1163,38 @@ fn video_codec() -> Option<VideoCodec> {
     })
 }
 
+#[derive(Clone, Copy)]
+struct VideoProfile {
+    width: u32,
+    overview: bool,
+}
+
+impl VideoProfile {
+    fn parse(spec: &str) -> Result<Self> {
+        let overview = spec == "overview";
+        let width = if overview { 640 } else { video_profile(spec)? };
+        Ok(Self { width, overview })
+    }
+
+    fn filter(self, hardware: bool) -> String {
+        let scale = if hardware {
+            video_filter_hw(self.width)
+        } else {
+            video_filter(self.width)
+        };
+        if self.overview {
+            // Drop frames before scaling. Preserve audio and the playback timeline.
+            format!("fps=15:round=near:eof_action=pass,{scale}")
+        } else {
+            scale
+        }
+    }
+}
+
 fn video_ffmpeg_command(
     input: &Path,
     output: &Path,
-    width: u32,
+    profile: VideoProfile,
     hardware_encode: bool,
 ) -> Result<Command> {
     let codec = video_codec().ok_or("当前 FFmpeg 缺少 H.264 编码器，无法生成视频代理")?;
@@ -1131,6 +1213,8 @@ fn video_ffmpeg_command(
             "file,pipe",
             "-threads",
             "2",
+            "-filter_threads",
+            "2",
         ]);
     command
         .arg("-i")
@@ -1140,16 +1224,13 @@ fn video_ffmpeg_command(
         .arg("-map")
         .arg("0:a:0?")
         .arg("-vf")
-        .arg(if hardware_encode {
-            video_filter_hw(width)
-        } else {
-            video_filter(width)
-        })
+        .arg(profile.filter(hardware_encode))
         .arg("-c:v");
     match codec {
         VideoCodec::LibX264 => {
             command.args([
-                "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
+                "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "24", "-pix_fmt",
+                "yuv420p",
             ]);
         }
         VideoCodec::MediaFoundation => {
@@ -1195,19 +1276,19 @@ fn video_ffmpeg_command(
     Ok(command)
 }
 
-fn run_video_ffmpeg(input: &Path, output: &Path, width: u32, token: u64) -> Result<()> {
+fn run_video_ffmpeg(input: &Path, output: &Path, profile: VideoProfile, token: u64) -> Result<()> {
     // Background proxy transcodes deliberately decode with FFmpeg's CPU
     // decoder. A 4K60 HEVC hardware decode alone can saturate the GPU's fixed
     // function decoder and starve canvas pan/zoom and video playback; the
-    // CPU cost is bounded to one below-normal worker instead. Encoding still
-    // uses the GPU hardware MFT when available.
+    // CPU cost is bounded to one below-normal worker. Prefer libx264 when
+    // installed, otherwise try Media Foundation hardware then software.
     for hardware_encode in [true, false] {
         if generation_cancelled(token) {
             return Err("视频代理生成已取消".into());
         }
         let mut log = tempfile::tempfile()?;
         let log_child = log.try_clone()?;
-        let mut command = video_ffmpeg_command(input, output, width, hardware_encode)?;
+        let mut command = video_ffmpeg_command(input, output, profile, hardware_encode)?;
         command.stderr(Stdio::from(log_child));
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -1215,7 +1296,7 @@ fn run_video_ffmpeg(input: &Path, output: &Path, width: u32, token: u64) -> Resu
         };
         let pid = child.id();
         ACTIVE_VIDEO_CHILDREN.lock().unwrap().push(pid);
-        let waited = wait_timeout_labeled(&mut child, VIDEO_TIMEOUT, "视频代理");
+        let waited = wait_video_progress(&mut child, output, token);
         ACTIVE_VIDEO_CHILDREN
             .lock()
             .unwrap()
@@ -1227,7 +1308,7 @@ fn run_video_ffmpeg(input: &Path, output: &Path, width: u32, token: u64) -> Resu
         if status.success() {
             return Ok(());
         }
-        if hardware_encode {
+        if hardware_encode && video_codec() == Some(VideoCodec::MediaFoundation) {
             // The hardware MFT depends on the GPU/driver and the source
             // profile. A fast failure falls back to software encoding.
             continue;
@@ -1247,6 +1328,40 @@ fn run_video_ffmpeg(input: &Path, output: &Path, width: u32, token: u64) -> Resu
     unreachable!()
 }
 
+// The timeout protects against a stalled encoder, not a long recording.
+fn wait_video_progress(child: &mut Child, output: &Path, token: u64) -> Result<ExitStatus> {
+    let mut size = 0;
+    let mut progress = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => (),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        }
+        if let Ok(meta) = fs::metadata(output)
+            && meta.len() > size
+        {
+            size = meta.len();
+            progress = Instant::now();
+        }
+        if generation_cancelled(token) || progress.elapsed() >= VIDEO_STALL_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(if generation_cancelled(token) {
+                "视频代理生成已取消"
+            } else {
+                "视频代理生成超时"
+            }
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn is_mp4(bytes: &[u8]) -> bool {
     bytes.len() > 32 && &bytes[4..8] == b"ftyp"
 }
@@ -1255,9 +1370,11 @@ fn generate_video(
     item: &Media,
     dir: &Path,
     cache_path: &Path,
-    width: u32,
+    profile: VideoProfile,
     token: u64,
 ) -> Result<()> {
+    // Reserve before extraction: queued videos must not hold full-size temp copies.
+    let _video_slot = acquire_video_slot(token).ok_or("视频代理生成已取消")?;
     fs::create_dir_all(dir)?;
     let mut temporary;
     let input = match &item.source {
@@ -1267,7 +1384,15 @@ fn generate_video(
                 .prefix(".refboard-vproxy-in-")
                 .suffix(&format!(".{}", item.info.ext))
                 .tempfile()?;
-            item.copy(0, item.info.size, &mut temporary)?;
+            let mut offset = 0;
+            while offset < item.info.size {
+                if generation_cancelled(token) {
+                    return Err("视频代理生成已取消".into());
+                }
+                let len = (item.info.size - offset).min(4 * 1024 * 1024);
+                item.copy(offset, len, &mut temporary)?;
+                offset += len;
+            }
             temporary.flush()?;
             if generation_cancelled(token) {
                 return Err("视频代理生成已取消".into());
@@ -1280,46 +1405,57 @@ fn generate_video(
         .suffix(".mp4")
         .tempfile_in(dir)?;
     {
-        let Some(_video_slot) = acquire_video_slot(token) else {
-            return Err("视频代理生成已取消".into());
-        };
-        if generation_cancelled(token) {
-            return Err("视频代理生成已取消".into());
-        }
         let _slot = acquire_slot();
         if generation_cancelled(token) {
             return Err("视频代理生成已取消".into());
         }
-        run_video_ffmpeg(input, output.path(), width, token)?;
+        run_video_ffmpeg(input, output.path(), profile, token)?;
     }
-    let bytes = fs::read(output.path())?;
-    if !is_mp4(&bytes) {
+    if !valid_cache(output.path()) {
         return Err("FFmpeg 未生成有效的视频代理".into());
     }
     output.as_file().sync_all()?;
     install(output, cache_path)
 }
 
-/// Return a cached H.264 proxy at the requested ladder width, on demand.
-pub fn render_video(item: &Media, spec: &str) -> Result<Vec<u8>> {
-    let width = video_profile(spec)?;
-    if !crate::MOVIES.contains(&item.info.ext.as_str()) {
-        return Err("仅视频支持低清代理".into());
-    }
-    if item.info.size == 0 {
-        return Err("视频数据为空".into());
+fn video_path(item: &Media, spec: &str, token: u64) -> Result<PathBuf> {
+    VideoProfile::parse(spec)?;
+    if !crate::MOVIES.contains(&item.info.ext.as_str()) || item.info.size == 0 {
+        return Err("视频素材无效".into());
     }
     let dir = video_cache_dir().ok_or("视频代理缓存目录不可用")?;
-    let key = format!("{}-{width}.mp4", hex(&content_hash(item)?));
-    let cache = dir.join(&key);
-    if let Some(bytes) = read_cache(&cache) {
-        return Ok(bytes);
+    let digest = hex(&content_hash_for(item, Some(token))?);
+    Ok(dir.join(format!("{digest}-{spec}.mp4")))
+}
+
+// Probe independently of the encoder queue so a long job cannot hide warm tiers.
+pub fn probe_video(item: &Media, spec: &str) -> Result<&'static str> {
+    let path = video_path(item, spec, generation_token())?;
+    if valid_cache(&path) {
+        return Ok("ready");
     }
+    if spec == "overview" && valid_cache(&video_path(item, "640", generation_token())?) {
+        return Ok("640");
+    }
+    Ok("missing")
+}
+
+pub fn video_file(item: &Media, spec: &str) -> Result<PathBuf> {
     let token = generation_token();
-    single_flight(&key, &cache, || {
-        generate_video(item, &dir, &cache, width, token)
-    })?;
-    read_cache(&cache).ok_or_else(|| "视频代理缓存不可用".into())
+    let cache = video_path(item, spec, token)?;
+    if !valid_cache(&cache) {
+        let profile = VideoProfile::parse(spec)?;
+        let key = cache.file_name().unwrap().to_string_lossy();
+        single_flight(&key, &cache, || {
+            generate_video(item, cache.parent().unwrap(), &cache, profile, token)
+        })?;
+    }
+    Ok(cache)
+}
+
+#[cfg(test)]
+pub fn render_video(item: &Media, spec: &str) -> Result<Vec<u8>> {
+    Ok(fs::read(video_file(item, spec)?)?)
 }
 
 #[cfg(test)]

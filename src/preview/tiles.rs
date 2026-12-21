@@ -277,12 +277,19 @@ pub(super) fn crop(path: &Path, step: u32, [x, y, w, h]: [u32; 4]) -> Result<Vec
     let mut out = bitmap(ow, oh);
     let mut packed = vec![0u8; ((TILE / step).pow(2) * 4) as usize];
     let mut pixels = vec![0u8; packed.len()];
+    // Read a contiguous directory span once instead of seeking back to the
+    // table between every pair of compressed blocks.
+    let cols = iw.div_ceil(TILE);
+    let first = (y / TILE * cols + x / TILE) * 4 + step.trailing_zeros();
+    let last = ((y + h - 1) / TILE * cols + (x + w - 1) / TILE) * 4 + step.trailing_zeros();
+    let mut table = vec![0; (last - first + 1) as usize * 12];
+    file.seek(SeekFrom::Start(12 + u64::from(first) * 12))?;
+    file.read_exact(&mut table)?;
     for ty in y / TILE..(y + h).div_ceil(TILE) {
         for tx in x / TILE..(x + w).div_ceil(TILE) {
-            let id = (ty * iw.div_ceil(TILE) + tx) * 4 + step.trailing_zeros();
-            file.seek(SeekFrom::Start(12 + u64::from(id) * 12))?;
-            let mut entry = [0; 12];
-            file.read_exact(&mut entry)?;
+            let id = (ty * cols + tx) * 4 + step.trailing_zeros();
+            let start = (id - first) as usize * 12;
+            let entry = &table[start..start + 12];
             let offset = u64::from_le_bytes(entry[..8].try_into()?);
             let len = u32::from_le_bytes(entry[8..].try_into()?) as usize;
             let (l, t) = (tx * TILE, ty * TILE);

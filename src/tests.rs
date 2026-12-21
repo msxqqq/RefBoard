@@ -1127,6 +1127,13 @@ fn serve_keeps_range_head_and_gif_poster_semantics_for_shared_media() -> Result<
         )
     );
     assert_eq!(res.body(), &video[video.len() - 64..]);
+    let initial = get("/media/1", Some("bytes=0-"))?;
+    assert_eq!(initial.status(), 206);
+    assert_eq!(
+        initial.headers()["content-range"],
+        format!("bytes 0-262143/{}", video.len())
+    );
+    assert_eq!(initial.body(), &video[..262144]);
     let res = get("/media/1", Some("bytes=100-"))?;
     let capped = 100 + 4 * 1024 * 1024 - 1;
     assert_eq!(res.status(), 206);
@@ -1246,6 +1253,13 @@ fn embedded_proxy_cache_survives_board_move_without_ffmpeg() -> Result<()> {
     let video_key = proxy::cache_key_hex(&media[0])?;
     let gif_key = proxy::cache_key_hex(&media[1])?;
     fs::write(video_dir.join(format!("{video_key}-640.mp4")), &video_proxy)?;
+    assert_eq!(proxy::probe_video(&media[0], "overview")?, "640");
+    let mut overview = video_proxy.clone();
+    overview[300] = 17;
+    fs::write(
+        video_dir.join(format!("{video_key}-overview.mp4")),
+        &overview,
+    )?;
     fs::write(gif_dir.join(format!("{gif_key}-640.gif")), &gif_proxy)?;
     let board = dir.path().join("portable.rboard");
     let scene = serde_json::from_value(json!({"items": items, "camera": [0, 0, 1]}))?;
@@ -1256,7 +1270,74 @@ fn embedded_proxy_cache_survives_board_move_without_ffmpeg() -> Result<()> {
     fs::remove_dir_all(&gif_dir)?;
     let loaded = scene::load(&board)?;
     assert_eq!(proxy::render_video(&loaded.assets[0], "640")?, video_proxy);
+    assert_eq!(
+        proxy::render_video(&loaded.assets[0], "overview")?,
+        overview
+    );
+    let range = serve(
+        Request::builder()
+            .uri("/media/1?vproxy=overview")
+            .header("Range", "bytes=299-301")
+            .body(vec![])?,
+        &store,
+    )?;
+    assert_eq!(range.status(), 206);
+    assert_eq!(range.body(), &[0, 17, 0]);
+    assert_eq!(range.headers()["content-range"], "bytes 299-301/4096");
+    assert!(proxy::probe_video(&media[0], "../overview").is_err());
     assert_eq!(proxy::render(&loaded.assets[1], "640")?, gif_proxy);
+    Ok(())
+}
+
+#[test]
+fn overview_transcode_preserves_source_and_produces_15fps() -> Result<()> {
+    let _serial = PROXY_TEST_LOCK.lock().unwrap();
+    if !proxy_ffmpeg_available() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    proxy::use_video_cache_dir(&tmp.path().join("cache"));
+    let source = tmp.path().join("sample.mp4");
+    let status = Command::new(media::ffmpeg())
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=960x540:rate=60:duration=1",
+            "-c:v",
+            "mpeg4",
+        ])
+        .arg(&source)
+        .status()?;
+    assert!(status.success());
+    let original = fs::read(&source)?;
+    let item = Media {
+        info: Media::from_path(source.clone(), 7)?.info,
+        source: Source::Bytes(Arc::new(original.clone())),
+    };
+    let store = Store::default();
+    store.lock().unwrap().insert(7, item);
+    let get = |url| serve(Request::builder().uri(url).body(vec![]).unwrap(), &store);
+    assert_eq!(get("/media/7?vcheck=overview")?.body(), b"missing");
+    assert!(get("/media/7?vprepare=overview")?.body().is_empty());
+    assert_eq!(get("/media/7?vcheck=overview")?.body(), b"ready");
+    assert_eq!(get("/media/7?vcheck=640")?.body(), b"missing");
+    let proxy = tmp.path().join("check.mp4");
+    fs::write(&proxy, get("/media/7?vproxy=overview")?.body())?;
+    let decoded = Command::new(media::ffmpeg())
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(proxy)
+        .args(["-an", "-f", "framemd5", "pipe:1"])
+        .output()?;
+    assert!(decoded.status.success());
+    let frames = String::from_utf8(decoded.stdout)?;
+    assert!(frames.contains("640x360"));
+    assert_eq!(frames.lines().filter(|l| l.starts_with("0,")).count(), 15);
+    assert_eq!(get("/media/7")?.body(), &original);
+    assert_eq!(fs::read(source)?, original);
     Ok(())
 }
 

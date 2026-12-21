@@ -235,11 +235,16 @@ fn decode(media: &Media, spec: &str) -> Result<Vec<u8>> {
         return Err("不支持缩略图".into());
     }
     let prepare = spec == "tiles";
-    let quick = spec.starts_with("tile,");
+    // A viewport request may arrive before JS knows that a cached pyramid
+    // exists, or after its pack has been evicted. Both paths use source pixels.
+    let window = spec.starts_with("window,");
+    let quick = window || spec.starts_with("tile,");
     let spec = if prepare {
         "2048"
     } else {
-        spec.strip_prefix("tile,").unwrap_or(spec)
+        spec.strip_prefix("tile,")
+            .or_else(|| spec.strip_prefix("window,"))
+            .unwrap_or(spec)
     };
     let (spec, warm) = match spec.split_once("&warm=") {
         Some(("160", "1024")) => ("160", Some(1024)),
@@ -251,7 +256,7 @@ fn decode(media: &Media, spec: &str) -> Result<Vec<u8>> {
         None => (spec, None),
     };
     let mut values = spec.split(',').map(str::parse::<u32>);
-    let side = values.next().ok_or("缺少缩略图尺寸")??;
+    let mut side = values.next().ok_or("缺少缩略图尺寸")??;
     if !(if quick {
         matches!(side, 1 | 2 | 4 | 8)
     } else {
@@ -271,19 +276,46 @@ fn decode(media: &Media, spec: &str) -> Result<Vec<u8>> {
     };
     let mut data = Vec::new();
     if quick {
-        let path = tiles::lookup(media.info.id).ok_or("分块尚未就绪")?;
-        return tiles::crop(&path, side, region.ok_or("缺少预览区域")?);
-    }
-    let stamp = stamp(media);
-    let cache = if prepare || (matches!(side, SMALL | 512 | 1024 | 2048) && region.is_none()) {
-        if stamp.is_none() {
-            data.reserve_exact(media.info.size as usize);
-            media.copy(0, media.info.size, &mut data)?;
+        let rect = region.ok_or("缺少预览区域")?;
+        if let Some(path) = tiles::lookup(media.info.id) {
+            match tiles::crop(&path, side, rect) {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) if !window => return Err(error),
+                Err(_) => (), // Missing or invalid pack: use the source below.
+            }
+        } else if !window {
+            return Err("分块尚未就绪".into());
         }
-        cache_for(stamp.as_deref().map(str::as_bytes).unwrap_or(&data))
+        let [x, y, w, h] = rect;
+        if w == 0 || h == 0 || w.max(h) > 4096 * side || x % side != 0 || y % side != 0 {
+            return Err("无效预览区域".into());
+        }
+        side = w.max(h).div_ceil(side);
+    }
+    let cache = if prepare || (matches!(side, SMALL | 512 | 1024 | 2048) && region.is_none()) {
+        if let Some(key) = stamp(media) {
+            cache_for(key.as_bytes())
+        } else if let Some(dir) = directory() {
+            let name = crate::proxy::image_cache_key(media, &mut data)?;
+            Some((dir, name))
+        } else {
+            None
+        }
     } else {
         None
     };
+    // Discover existing .rbt files as soon as a thumbnail is requested. This
+    // also covers .rboard and loose files, without blocking the window thread.
+    if !prepare
+        && region.is_none()
+        && tiles::lookup(media.info.id).is_none()
+        && let Some((dir, name)) = &cache
+    {
+        let path = dir.join(format!("{name}.rbt"));
+        if tiles::exists(&path) {
+            tiles::register(media.info.id, path);
+        }
+    }
     let cache_path = |size| {
         cache.as_ref().map(|(dir, name)| {
             if size == SMALL {
@@ -383,6 +415,7 @@ fn scale_large(
         let oh = height as usize;
         let row_bytes = w.checked_mul(4).ok_or("图像尺寸错误")?;
         let stride = u32::try_from(row_bytes)?;
+        let mut strip = Vec::new();
         for y in 0..oh {
             let top = y * h / oh;
             let bottom = (y + 1) * h / oh;
@@ -393,7 +426,7 @@ fn scale_large(
                 Width: w as i32,
                 Height: rows as i32,
             };
-            let mut strip = vec![0u8; rows * row_bytes];
+            strip.resize(rows * row_bytes, 0);
             convert.CopyPixels(&area, stride, &mut strip)?;
             for x in 0..ow {
                 let left = x * w / ow;
@@ -521,6 +554,10 @@ fn scale(data: &[u8], side: u32, region: Option<[u32; 4]>) -> Result<Vec<u8>> {
         let factor = (side as f64 / w.max(h) as f64).min(1.);
         let width = ((w as f64 * factor).round() as u32).max(1);
         let height = ((h as f64 * factor).round() as u32).max(1);
+        if factor == 1. && thumb.is_none() {
+            // Direct BGRA copy avoids a redundant scaler for native windows.
+            return scale_large(&factory, source, w as usize, h as usize, width, height);
+        }
         let scaler = factory.CreateBitmapScaler()?;
         if scaler
             .Initialize(source, width, height, WICBitmapInterpolationModeLinear)
@@ -628,6 +665,70 @@ mod tests {
         let mut original = Vec::new();
         media.copy(0, media.info.size, &mut original)?;
         assert_eq!(original, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn viewport_uses_registered_tiles_and_falls_back_after_eviction() -> Result<()> {
+        let mut pixels = bitmap(1111, 777);
+        for (n, px) in pixels[HEADER..].chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[(n / 1111) as u8, n as u8, 55, 255]);
+        }
+        let media = Media {
+            info: crate::media::Info {
+                id: 923456,
+                name: "area.bmp".into(),
+                ext: "bmp".into(),
+                size: pixels.len() as u64,
+            },
+            source: Source::Bytes(pixels.clone().into()),
+        };
+        let expected = scale(&pixels, 1024, Some([245, 235, 793, 538]))?;
+        let spec = "window,1,245,235,793,538";
+        assert_eq!(render(&media, spec)?, expected);
+        let dir = tempfile::tempdir()?;
+        let pack = dir.path().join("area.rbt");
+        tiles::build(&pack, &pixels)?;
+        tiles::register(media.info.id, pack.clone());
+        assert_eq!(render(&media, spec)?, expected);
+        assert_eq!(
+            render(&media, "window,4,232,204,879,573")?,
+            tiles::crop(&pack, 4, [232, 204, 879, 573])?
+        );
+        fs::remove_file(pack)?;
+        assert_eq!(render(&media, spec)?, expected);
+        for bad in [
+            "window,3,0,0,30,30",
+            "window,4,3,0,100,100",
+            "window,1,0,0,5000,100",
+            "window,1,1024,0,100,100",
+            "window,8",
+            "window,2,0,0,0,1",
+        ] {
+            assert!(render(&media, bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_image_cache_lookups_do_not_copy_source_bytes() -> Result<()> {
+        let data = vec![74; 1024 * 1024];
+        let media = Media {
+            info: crate::media::Info {
+                id: 923457,
+                name: "cache.png".into(),
+                ext: "png".into(),
+                size: data.len() as u64,
+            },
+            source: Source::Bytes(data.clone().into()),
+        };
+        let mut first = Vec::new();
+        let key = crate::proxy::image_cache_key(&media, &mut first)?;
+        assert_eq!(key, cache_for(&data).unwrap().1);
+        assert_eq!(first, data);
+        let mut again = Vec::new();
+        assert_eq!(crate::proxy::image_cache_key(&media, &mut again)?, key);
+        assert!(again.is_empty());
         Ok(())
     }
 
