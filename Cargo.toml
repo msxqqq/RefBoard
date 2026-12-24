@@ -1,6 +1,6 @@
 [package]
 name = "RefBoard"
-version = "0.1.22"
+version = "0.1.23"
 edition = "2024"
 description = "Windows 参考素材管理软件，在同一张画布上整理图片、视频、GIF、文件、网页链接和文字说明。"
 
@@ -35,6 +35,7 @@ windows = { version = "0.62", features = [
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security_Cryptography",
     "Win32_Storage_Compression",
     "Win32_Storage_FileSystem",

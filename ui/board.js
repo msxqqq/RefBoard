@@ -113,9 +113,29 @@ function button(label, action) {
   b.onclick = action;
   return b;
 }
+function externalLink(link, url, label = url) {
+  link.href = url;
+  link.textContent = label;
+  link.title = url;
+  link.onclick = (e) => {
+    e.preventDefault();
+    send("openWeb", { url });
+  };
+  return link;
+}
+function showUpdate({ version, url }) {
+  $("updateTitle").textContent = `RefBoard ${version} 已发布`;
+  externalLink($("updateLink"), url, "下载 Windows x64 EXE");
+  $("updateNotice").hidden = false;
+  syncDirectRects();
+}
+$("dismissUpdate").onclick = () => {
+  $("updateNotice").hidden = true;
+  syncDirectRects();
+};
 function dialog(title, body, buttons) {
   closeMenus();
-  $("modal").classList.remove("embed-dialog");
+  modal.classList.remove("embed-dialog", "help-dialog");
   $("modal").querySelector("h3").textContent = title;
   $("content").replaceChildren(body);
   $("modal")
@@ -2188,11 +2208,9 @@ function syncDirectRects() {
       if (Number.isFinite(headZ)) above.push({ z: headZ, el: node.embedHead, pad: 0 });
     }
   }
-  // Menus are outside #world and above every card, but they should not make
-  // the whole native application vanish. Keep it visible and cut only the
-  // menu's rectangles out of the native region instead.
-  for (const menu of document.querySelectorAll("#menus .menu")) {
-    above.push({ z: Number.MAX_SAFE_INTEGER, el: menu, pad: 1 });
+  // Keep native cards visible outside the menu and update notice.
+  for (const overlay of document.querySelectorAll("#menus .menu, #updateNotice:not([hidden])")) {
+    above.push({ z: Number.MAX_SAFE_INTEGER, el: overlay, pad: 1 });
   }
   const bounds = above.map((entry) => {
     const r = entry.el.getBoundingClientRect();
@@ -3087,7 +3105,7 @@ function edge(x, y) {
 function point(e) {
   return [e.clientX, e.clientY];
 }
-const ui = "button,input,textarea,#player,#tools,.menu,dialog,#busy";
+const ui = "button,input,textarea,#player,#tools,.menu,dialog,#busy,#updateNotice";
 const titlebar = $("titlebar");
 const opacitySlider = $("opacity");
 for (const [id, command] of [
@@ -3111,7 +3129,7 @@ titlebar.ondblclick = (e) => {
 document.oncontextmenu = (e) => e.preventDefault();
 document.onauxclick = (e) => e.preventDefault();
 document.onwheel = (e) => {
-  if (modal.open || e.target.closest(".menu")) return;
+  if (modal.open || e.target.closest(".menu,#updateNotice")) return;
   e.preventDefault();
   if (ratesOpen()) closeRates();
   if (gesture?.mode === "regroup") return;
@@ -4103,6 +4121,9 @@ window.receive = (msg) => {
     case "toast":
       toast(msg.text);
       break;
+    case "update":
+      showUpdate(msg.notice);
+      break;
     case "opacity":
       if (!opacitySlider.matches(":active")) opacitySlider.value = msg.level;
       opacitySlider.title = "窗口不透明度 " + msg.level + "%";
@@ -4332,6 +4353,92 @@ const commands = {
   animate: ["播放 / 暂停 GIF"],
   palette: ["命令面板", "Ctrl+Shift+P"],
 };
+const helpSections = [
+  ["场景与文件", [
+    "new", "open", "last", "images", "files", "save", "as", "export", "exportSelected",
+  ]],
+  ["添加与编辑", [
+    "copy", "cut", "paste", "duplicate", "undo", "redo", "all", "delete",
+    "link", "text", "note", "draw", "group", "ungroup", "embed", "embedDirect", "embedCapture",
+    ["Enter", "编辑选中的注释或卡片。附件卡片会打开另存对话框。"],
+    ["Enter", "提交链接或单行注释、确认转换格式、执行命令面板的第一项"],
+    ["Ctrl+Enter", "提交多行注释或文字说明"],
+  ]],
+  ["画布与窗口", [
+    ["focus", "聚焦所选项。再次按下返回原视图。"], ["fit", "查看全图"],
+    "previous", "next", "zoomReset",
+    ["Ctrl+= / Ctrl++ / Ctrl+-", "以窗口中心放大或缩小"],
+    "grid", "lockCanvas", ["grayAll", "切换画布灰度"],
+    ["Alt+1 / Alt+2", "切换深色或浅色主题"],
+    ["onTop", "切换窗口置顶"], ["onBottom", "切换窗口置底"],
+    ["maximize", "最大化或还原"], "minimize", "fitWindow", "lockWindow", "newWindow", "exit",
+    ["pass", "切换鼠标穿透。穿透时也可用 Ctrl+T 恢复。"], "moreOpacity", "lessOpacity",
+    "layers", "settings", "palette", "help",
+    ["Esc", "关闭对话框或菜单、取消拖动、退出绘制或清除选区"],
+  ]],
+  ["变换与排列", [
+    "flipX", "flipY", ["gray", "切换所选项灰度"], "pixel", "lock",
+    "front", "back", "reset", "uncrop", "pack", "byName", "byOrder",
+    "left", "right", "top", "bottom", "stack", "width", "height", "size",
+  ]],
+  ["视频与 GIF", [
+    ["play", "播放或暂停。多选时一起切换所选视频和 GIF。"],
+    "prevFrame", "nextFrame", "backward", "forward", ["mute", "切换所选视频静音"],
+    ["Enter / Space", "操作聚焦的倍速按钮或倍速选项"],
+  ]],
+  ["鼠标操作", [
+    ["左键 / 左键拖动空白处", "选择或框选素材"],
+    ["Shift+左键 / Shift+框选", "切换所点选项目或扩展选区"],
+    ["Shift+中键单击", "从选区中移除素材或其编组"],
+    ["中键拖动 / Alt+左键拖动", "平移画布"],
+    ["滚轮 / Z+左键拖动", "缩放画布"],
+    ["右键 / 右键拖动", "打开菜单或移动窗口"],
+    ["双击窗口顶栏", "最大化或还原窗口"],
+    ["双击素材 / 双击空白处", "聚焦素材、编辑卡片或另存附件；空白处查看全图，画布为空时打开场景"],
+    ["拖动注释标题 / 双击标题", "移动整组或编辑标题"],
+    ["Ctrl+中键拖动素材", "加入、移出或更换注释组"],
+    ["Shift+左键拖动素材", "沿水平方向或垂直方向移动"],
+    ["左键拖动四角 / Ctrl+左键拖动四角", "等比缩放或独立调整宽高"],
+    ["Ctrl+左键拖动素材", "旋转；拖动时加按 Shift 可按 15° 步进"],
+    ["Ctrl+Alt+左键拖动素材", "等比缩放所选项"],
+    ["Ctrl+Alt+Shift+左键拖动素材", "调整素材不透明度"],
+    ["Alt+Shift+左键拖动素材", "按拖动方向翻转素材"],
+    ["C+左键拖动素材", "裁剪素材"],
+  ]],
+];
+function helpPage() {
+  const body = el("div");
+  body.className = "help-page";
+  const overview = el("p");
+  overview.textContent =
+    "将文件拖入画布，或粘贴网址和文字。保存场景时会打包原始附件，可从右键菜单取回。视频和 GIF 选中后显示播放条，可调倍速；扩展格式预览、代理和格式转换使用 FFmpeg。";
+  body.append(overview);
+  const sections = el("div");
+  sections.className = "help-sections";
+  for (const [title, shortcuts] of helpSections) {
+    const section = el("section"), heading = el("h4"), list = el("dl");
+    heading.textContent = title;
+    for (const entry of shortcuts) {
+      const [key, description] = Array.isArray(entry) ? entry : [entry];
+      const command = commands[key];
+      const term = el("dt"), keys = el("kbd"), detail = el("dd");
+      keys.textContent = command?.[1] || key;
+      detail.textContent = description || command[0];
+      term.append(keys);
+      list.append(term, detail);
+    }
+    section.append(heading, list);
+    sections.append(section);
+  }
+  body.append(sections);
+  const repository = el("p");
+  repository.className = "help-repository";
+  repository.append("GitHub 仓库　", externalLink(el("a"), "https://github.com/msxqqq/RefBoard"));
+  body.append(repository);
+  dialog("帮助", body, [["关闭"]]);
+  modal.classList.add("help-dialog");
+  $("content").scrollTop = 0;
+}
 function palette() {
   const box = el("div"),
     search = el("input"),
@@ -4501,12 +4608,7 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
       palette();
       break;
     case "help":
-      dialog(
-        "帮助",
-        "Ctrl + O 添加任意文件，保存场景时一并打包。\n右键图片、视频、GIF 或文件卡片，选择「另存附件」保存原文件。\n双击附件卡片也可另存。单独拖入场景文件会打开场景。\nCtrl + V 粘贴网址或文字，双击卡片可编辑。\nCtrl + Shift + K 添加网页链接，右键链接可打开网页。\nCtrl + Shift + N 添加文字说明。\nCtrl + Shift + W 打开「嵌入应用窗口…」；选中嵌入卡片后，Ctrl + Alt + D 改为直接放入窗口，Ctrl + Alt + C 改用实时画面。\n直接嵌入的原生窗口与卡片边界完全贴合；打开菜单时嵌入应用保持可见，仅在菜单覆盖处裁切。\n\n" +
-          "鼠标移到窗口顶部，可调透明度、置顶、最小化、最大化或关闭。\n右键打开菜单，按住右键拖动窗口。\n中键或 Alt + 左键平移，滚轮缩放。\n左键框选，双击图像或按空格聚焦，Ctrl + 空格查看全图。\nCtrl + N 添加底层注释框，自动框住所选内容。\n拖动标题可整组移动，双击标题或选中后按 Enter 改名。\nCtrl + 中键拖入注释框可加入分组，拖到框外可移出。按 Esc 取消。\n排列时先排组内素材，再按组排列，注释框自动调整大小。\nCtrl + 拖动旋转，Ctrl + Alt + 拖动缩放。\n按住 Ctrl 拖动四角手柄可非等比缩放（鼠标需在手柄上；卡片内部仍是旋转）。\n图像 → 尺寸 → 重置图像可把所选卡片旋转归零，有源比例的图片/视频/GIF/嵌入窗口等还会恢复源比例（保持中心与面积）。\n按住 C 拖动裁剪，Ctrl + Shift + C 还原。\n\n拖入 GIF 或视频，单击素材显示下方播放条。\n点击播放条右端的倍速，选择视频或 GIF 的播放速度。\nK 播放或暂停（多选时一起播放/暂停所选视频和 GIF），逗号键上一帧，句号键下一帧。\nJ / L 快退或快进 5 秒，M 切换视频静音。\nGIF 与视频都会按卡片在屏幕上的实际像素大小自动选择最合适的代理档位，放大或缩小时逐级切换并对齐到同一帧，离屏项保持低档位，选中的视频使用原文件。\nK 可播放或暂停；多选视频和 GIF 后按 K 可一起播放或一起暂停。视频与 GIF 代理需要 FFmpeg，不可用时自动继续播放原文件。\n右键图像或视频选择「用 FFmpeg 转换格式…」，选择目标格式并确认后开始转换。\nCtrl + Shift + P 搜索命令。",
-        [["关闭"]],
-      );
+      helpPage();
       break;
     case "undo":
       history(undo, redo);
@@ -4897,7 +4999,7 @@ document.onkeydown = (e) => {
     return;
   }
   if (gesture) return;
-  if (e.target.closest?.("#speedControl") && (key === "enter" || key === " ")) return;
+  if (e.target.closest?.("#speedControl,#updateNotice") && (key === "enter" || key === " ")) return;
   keys.add(key);
   if (e.ctrlKey && e.shiftKey && ["+", "=", "-", "_"].includes(key)) {
     e.preventDefault();

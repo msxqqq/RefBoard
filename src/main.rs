@@ -8,6 +8,7 @@ mod preview;
 mod proxy;
 mod pur;
 mod scene;
+mod updates;
 #[cfg(test)]
 mod tests;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -45,6 +46,7 @@ enum Msg {
     Converted(u64, Media),
     ClipboardCopied { token: String, seq: u32 },
     ClipboardCopyFailed { token: String, error: String },
+    Update(updates::Notice),
     EmbedSize { id: u64, w: u32, h: u32 },
     EmbedClosed { id: u64, reason: String },
     EmbedMinimized { id: u64, minimized: bool },
@@ -125,6 +127,7 @@ fn load_scene(path: PathBuf, mut next: u64) -> Result<Msg> {
 }
 struct App {
     startup: Option<thread::JoinHandle<Result<Msg>>>,
+    check_updates_on_ready: bool,
     web: WebView,
     win: Window,
     proxy: EventLoopProxy<Msg>,
@@ -305,12 +308,21 @@ impl App {
                     | "dirty"
                     | "pass"
                     | "addPaths"
+                    | "openWeb"
             )
         {
             return Ok(());
         }
         match kind {
             "ready" => {
+                if std::mem::take(&mut self.check_updates_on_ready) {
+                    let proxy = self.proxy.clone();
+                    thread::spawn(move || {
+                        if let Some(notice) = updates::check() {
+                            let _ = proxy.send_event(Msg::Update(notice));
+                        }
+                    });
+                }
                 if let Some(worker) = self.startup.take() {
                     self.task_loading("正在打开场景…", move || {
                         worker.join().map_err(|_| "场景读取中断")?
@@ -756,6 +768,10 @@ impl App {
     fn handle(&mut self, msg: Msg) -> Result<()> {
         match msg {
             Msg::Input(v) => return self.input(v),
+            Msg::Update(notice) => {
+                self.notify(json!({"event":"update","notice":notice}));
+                return Ok(());
+            }
             Msg::Hover(active) => {
                 self.notify(json!({"event":"hover","active":active}));
                 return Ok(());
@@ -1388,6 +1404,7 @@ fn run() -> Result<()> {
     let web = web_builder.with_url("board://localhost/").build(&win)?;
     let mut app = App {
         startup,
+        check_updates_on_ready: true,
         web,
         win,
         proxy: events.create_proxy(),

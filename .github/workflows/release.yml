@@ -34,8 +34,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $zip = "RefBoard-$env:RELEASE_TAG-windows-x64.zip"
-          $files = @('target/release/RefBoard.exe', 'README.md', 'PERFORMANCE.md')
-          Compress-Archive -Path $files -DestinationPath $zip
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
-          gh release create $env:RELEASE_TAG $zip --verify-tag --title "RefBoard $env:RELEASE_TAG" --notes "Windows x64 免安装版。解压后运行单个 RefBoard.exe（WebView2Loader 已内嵌，只需系统 WebView2 运行时）。`n`nSHA256: $hash"
+          $exe = "RefBoard-$env:RELEASE_TAG-windows-x64.exe"
+          Copy-Item target/release/RefBoard.exe -Destination $exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          gh release create $env:RELEASE_TAG $exe --verify-tag --title "RefBoard $env:RELEASE_TAG" --notes "Windows x64 免安装版。下载 EXE 后直接运行（WebView2Loader 已内嵌，只需系统 WebView2 运行时）。`n`nSHA256: $hash"

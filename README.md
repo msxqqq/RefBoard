@@ -4,6 +4,11 @@ RefBoard 是一款 Windows **参考素材管理软件**。你可以把图片、�
 
 [下载 Windows x64 免安装版](https://github.com/msxqqq/RefBoard/releases/latest) · [查看所有版本](https://github.com/msxqqq/RefBoard/releases)
 
+## v0.1.23 更新
+
+- 每次启动时在后台检查 GitHub 发布版本，确认有新版后提示下载 Windows x64 EXE。检查失败时保持静默。
+- 帮助页按操作分组，列出全部快捷键、组合鼠标操作和 GitHub 仓库地址。
+
 ## v0.1.22 更新
 
 - **视频聚焦与返回**。再次按空格时先显示原来的画布，再分帧恢复自动暂停的媒体。手动暂停的视频保持暂停。
@@ -18,7 +23,7 @@ RefBoard 是一款 Windows **参考素材管理软件**。你可以把图片、�
 
 ## 快速开始
 
-1. 下载名称以 `windows-x64.zip` 结尾的程序包，解压后运行 `RefBoard.exe`。如果系统缺少 [Microsoft Edge WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)，请先安装。
+1. 下载名称以 `windows-x64.exe` 结尾的免安装版并直接运行。如果系统缺少 [Microsoft Edge WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)，请先安装。
 2. 拖入素材，或右键选择「添加」。粘贴网址可创建链接卡片，粘贴文字可创建说明卡片。双击卡片可编辑，右键链接可打开网页。
 3. 框选相关素材，按 `Ctrl+N` 添加注释框。双击标题改名，拖动标题移动整组。按 `Ctrl+P` 自动排列，嵌套的子组会分别紧密排列，注释框随内容缩放。「统一宽度」「统一高度」「统一尺寸」「统一面积」都会保持素材宽高比、不会拉伸图像；「统一尺寸」以第一个素材的宽高为目标框，其余素材等比缩放至框内。
 4. 按 `Ctrl+S` 保存为 `.rboard` 场景。文件随场景打包，网页链接只保存地址和标题。再次打开场景时可直接取回内嵌文件。
