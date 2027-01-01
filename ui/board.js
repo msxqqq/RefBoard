@@ -2443,6 +2443,8 @@ function makeNode(i) {
       node.videoRetry = {};
       content.playsInline = true;
       content.preload = "metadata";
+      const savedVolume = Number(i.volume);
+      content.volume = Number.isFinite(savedVolume) ? Math.max(0, Math.min(1, savedVolume)) : 1;
       content.muted = i.muted ?? prefs.mute;
       content.loop = i.loop ?? prefs.loop;
       // Assigning src resets playbackRate to the media element's default.
@@ -2935,7 +2937,7 @@ function syncPlayer(time = player?.currentTime) {
   label("now", timeText(time));
   label("duration", timeText(player.duration));
   $("seek").value = player.duration ? (time / player.duration) * 10000 : 0;
-  if ($("sound").hidden !== isGif) $("sound").hidden = isGif;
+  if ($("soundControl").hidden !== isGif) $("soundControl").hidden = isGif;
   const times = player.times;
   const index = times ? frameAt(times, time) : 0;
   label("frameNumber", times
@@ -2944,8 +2946,21 @@ function syncPlayer(time = player?.currentTime) {
   const first = !!times && index === 0, last = !!times && index === times.length - 1;
   if ($("prevFrame").disabled !== first) $("prevFrame").disabled = first;
   if ($("nextFrame").disabled !== last) $("nextFrame").disabled = last;
-  label("sound", player.muted ? "静音" : "有声");
+  label("sound", videoIsSilent(player) ? "静音" : "有声");
+  syncVolume(player);
   label("speed", player.playbackRate + "×");
+}
+function syncVolume(video) {
+  if (!(video instanceof HTMLVideoElement)) return;
+  const percent = Math.round(Math.max(0, Math.min(1, video.volume)) * 100);
+  const slider = $("volume");
+  if (slider.value !== String(percent)) slider.value = percent;
+  const fill = percent + "%";
+  if (slider.style.getPropertyValue("--volume") !== fill)
+    slider.style.setProperty("--volume", fill);
+  const value = $("volumeValue");
+  const text = percent + "%";
+  if (value.textContent !== text) value.textContent = text;
 }
 function positionPlayer() {
   if (!player || !single()) return;
@@ -3000,6 +3015,36 @@ function toggleSelectedPlayback() {
   }
   syncPlayer();
 }
+const lastVideoVolume = new WeakMap();
+const videoIsSilent = (v) => v.muted || v.volume === 0;
+function setVideoAudible(v) {
+  if (v.volume === 0) v.volume = lastVideoVolume.get(v) || 1;
+  v.muted = false;
+}
+function setVideoVolume(v, value) {
+  const volume = Math.max(0, Math.min(1, Number(value) || 0));
+  if (v.volume > 0) lastVideoVolume.set(v, v.volume);
+  v.volume = volume;
+  if (volume > 0) lastVideoVolume.set(v, volume);
+  // Dragging the volume slider makes the clip audible; zero is silent.
+  v.muted = volume === 0;
+}
+function toggleSelectedMuted() {
+  const targets = chosen()
+    .map((item) => ({ item, media: nodes.get(item.id)?.playback }))
+    .filter(({ media }) => media instanceof HTMLVideoElement);
+  if (!targets.length) return;
+  // Mixed selection unifies first: any audible clip → mute all, otherwise all audible.
+  const muteAll = !targets.every(({ media }) => videoIsSilent(media));
+  for (const { item, media } of targets) {
+    if (muteAll) media.muted = true;
+    else setVideoAudible(media);
+    item.muted = media.muted;
+    item.volume = media.volume;
+  }
+  updateDirty();
+  syncPlayer();
+}
 async function frameStep(direction) {
   const target = player;
   if (!target) return;
@@ -3040,7 +3085,23 @@ $("seek").oninput = (e) => {
     syncPlayer();
   }
 };
-$("sound").onclick = () => changePlayback("muted", !player.muted);
+$("sound").onclick = () => toggleSelectedMuted();
+$("volume").oninput = (e) => {
+  if (!(player instanceof HTMLVideoElement)) return;
+  const item = single();
+  setVideoVolume(player, Number(e.target.value) / 100);
+  if (item) {
+    item.muted = player.muted;
+    item.volume = player.volume;
+  }
+  updateDirty();
+  syncPlayer();
+};
+const soundControl = $("soundControl");
+soundControl.onpointerenter = () => {
+  // Prefer opening upward; flip below only when the panel is too close to the top.
+  soundControl.classList.toggle("below", soundControl.getBoundingClientRect().top < 122);
+};
 const playbackRates = [2, 1.5, 1.25, 1, 0.75, 0.5, 0.25];
 const ratesOpen = () => $("speed").getAttribute("aria-expanded") === "true";
 function closeRates() {
@@ -3953,7 +4014,10 @@ function save(as = false) {
     const time = c instanceof HTMLVideoElement && !c.readyState ? (i.time || 0) : c.currentTime;
     const savedItem = { ...i, time, loop: c.loop, rate: c.playbackRate };
     if (gif(i)) savedItem.animate = !c.paused;
-    else savedItem.muted = c.muted;
+    else {
+      savedItem.muted = c.muted;
+      savedItem.volume = c.volume;
+    }
     return savedItem;
   });
   send("save", {
@@ -4383,7 +4447,9 @@ const helpSections = [
   ]],
   ["视频与 GIF", [
     ["play", "播放或暂停。多选时一起切换所选视频和 GIF。"],
-    "prevFrame", "nextFrame", "backward", "forward", ["mute", "切换所选视频静音"],
+    "prevFrame", "nextFrame", "backward", "forward",
+    ["mute", "切换所选视频静音。多选时全部一起切换。"],
+    ["声音按钮", "直接点击在静音和有声之间切换；悬停向上弹出音量滑条，拖动调整音量。"],
     ["Enter / Space", "操作聚焦的倍速按钮或倍速选项"],
   ]],
   ["鼠标操作", [
@@ -4411,7 +4477,7 @@ function helpPage() {
   body.className = "help-page";
   const overview = el("p");
   overview.textContent =
-    "将文件拖入画布，或粘贴网址和文字。保存场景时会打包原始附件，可从右键菜单取回。视频和 GIF 选中后显示播放条，可调倍速；扩展格式预览、代理和格式转换使用 FFmpeg。";
+    "将文件拖入画布，或粘贴网址和文字。保存场景时会打包原始附件，可从右键菜单取回。视频和 GIF 选中后显示播放条，可调倍速；视频可调音量。扩展格式预览、代理和格式转换使用 FFmpeg。";
   body.append(overview);
   const sections = el("div");
   sections.className = "help-sections";
@@ -4493,7 +4559,8 @@ function disabled(k, extractAsset = single()?.asset) {
     ].includes(k)
   )
     return !selection.size;
-  if (k === "mute") return !video(single());
+  if (k === "mute")
+    return !chosen().some((i) => nodes.get(i.id)?.playback instanceof HTMLVideoElement);
   if (k === "play")
     return !chosen().some((i) => {
       const p = nodes.get(i.id)?.playback;
@@ -4826,7 +4893,7 @@ function action(k, position = mouse, extractAsset = single()?.asset) {
       toggleSelectedPlayback();
       break;
     case "mute":
-      $("sound").click();
+      toggleSelectedMuted();
       break;
     case "loop":
       changePlayback("loop", !player.loop);
@@ -4942,7 +5009,7 @@ function menu(pos, extractAsset = single()?.asset) {
     draw,
     grayAll: gray,
     loop: player?.loop,
-    mute: player?.muted,
+    mute: !!player && videoIsSilent(player),
   };
   function show(entries, [x, y], level, parent) {
     while (menus.children.length > level) menus.lastChild.remove();
@@ -5000,6 +5067,11 @@ document.onkeydown = (e) => {
   }
   if (gesture) return;
   if (e.target.closest?.("#speedControl,#updateNotice") && (key === "enter" || key === " ")) return;
+  if (
+    e.target.closest?.("#volumePopup") &&
+    ["arrowleft", "arrowright", "arrowup", "arrowdown", "home", "end", "pageup", "pagedown", " "].includes(key)
+  )
+    return;
   keys.add(key);
   if (e.ctrlKey && e.shiftKey && ["+", "=", "-", "_"].includes(key)) {
     e.preventDefault();

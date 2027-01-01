@@ -15,6 +15,8 @@ function part(start, end) {
 
 class Video extends EventTarget {
   paused = true;
+  muted = false;
+  volume = 1;
   readyState = 2;
   seeking = false;
   duration = 20;
@@ -55,6 +57,7 @@ function fixture(count) {
     mouse: [0, 0], cam: [0, 0, 1], innerWidth: 1159, innerHeight: 708, devicePixelRatio: 1,
     performance, AbortController, HTMLVideoElement: Video, GifPlayer: class {},
     zoomBusyUntil: 0, visibilityFrame: 0, focusMode: null, player: null, syncPlayer() {},
+    updateDirty() {},
     requestAnimationFrame: () => 1, setTimeout: () => 1, clearTimeout() {},
     fetch(url) { return new Promise(resolve => requests.push({url, resolve})); },
   });
@@ -91,6 +94,34 @@ test("single selection uses original and large cards retain normal fps", () => {
   assert.equal(c.nodes.get(1).videoTiers.size, 0);
   assert.ok(c.nodes.get(2).videoTiers.has(640));
   assert.ok(c.nodes.get(3).videoTiers.has("overview"));
+});
+test("M toggles every selected video and leaves unselected clips alone", () => {
+  const c = fixture(3);
+  c.nodes.get(1).playback.muted = false;
+  c.nodes.get(2).playback.muted = true;
+  c.nodes.get(3).playback.muted = false;
+  c.selection = new Set([1, 2]);
+  c.toggleSelectedMuted();
+  assert.equal(c.nodes.get(1).playback.muted, true);
+  assert.equal(c.nodes.get(2).playback.muted, true);
+  assert.equal(c.nodes.get(3).playback.muted, false);
+  assert.equal(c.items[0].muted, true);
+  assert.equal(c.items[1].muted, true);
+  c.toggleSelectedMuted();
+  assert.equal(c.nodes.get(1).playback.muted, false);
+  assert.equal(c.nodes.get(2).playback.muted, false);
+  assert.equal(c.nodes.get(3).playback.muted, false);
+});
+test("a zero volume slider position is muted and restores the last audible level", () => {
+  const c = fixture(1), video = c.nodes.get(1).playback;
+  c.setVideoVolume(video, 0.4);
+  assert.equal(video.volume, 0.4);
+  assert.equal(video.muted, false);
+  c.setVideoVolume(video, 0);
+  assert.equal(video.muted, true);
+  c.toggleSelectedMuted();
+  assert.equal(video.muted, false);
+  assert.equal(video.volume, 0.4);
 });
 function handoff(c, tier) {
   const node = c.nodes.get(1), active = node.playback, standby = new Video();

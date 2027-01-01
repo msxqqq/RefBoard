@@ -33,7 +33,28 @@
       <input id="seek" type="range" min="0" max="10000" value="0" aria-label="播放进度" />
       <time id="duration"></time>
       <output id="frameNumber" title="当前帧 / 总帧数"></output>
-      <button id="sound" title="静音 / 取消静音 (M)">静音</button>
+      <div id="soundControl">
+        <button
+          id="sound"
+          title="点击切换静音 / 有声 (M)；悬停调节音量"
+          aria-label="静音 / 取消静音"
+          aria-controls="volumePopup"
+        >
+          静音
+        </button>
+        <div id="volumePopup" role="group" aria-label="音量">
+          <output id="volumeValue" for="volume">100%</output>
+          <input
+            id="volume"
+            type="range"
+            min="0"
+            max="100"
+            step="1"
+            value="100"
+            aria-label="音量"
+          />
+        </div>
+      </div>
       <div id="speedControl">
         <div id="ratesAbove" class="rates" hidden></div>
         <button
