@@ -58,6 +58,7 @@ function fixture(count) {
     performance, AbortController, HTMLVideoElement: Video, GifPlayer: class {},
     zoomBusyUntil: 0, visibilityFrame: 0, focusMode: null, player: null, syncPlayer() {},
     updateDirty() {},
+    clamp: (v, a, b) => Math.max(a, Math.min(b, v)),
     requestAnimationFrame: () => 1, setTimeout: () => 1, clearTimeout() {},
     fetch(url) { return new Promise(resolve => requests.push({url, resolve})); },
   });
@@ -67,6 +68,7 @@ function fixture(count) {
     part("function itemOnScreen(", "// Adaptive video ladder."),
     part("const VIDEO_TIER_WIDTHS =", "function updateDirty("),
     part("function toggleSelectedPlayback(", "async function frameStep("),
+    part("function step(", "function edge("),
   ].join("\n"), ctx);
   return ctx;
 }
@@ -122,6 +124,26 @@ test("a zero volume slider position is muted and restores the last audible level
   c.toggleSelectedMuted();
   assert.equal(video.muted, false);
   assert.equal(video.volume, 0.4);
+});
+test("J/L seek keeps a paused clip paused and a playing clip playing", () => {
+  const c = fixture(2);
+  const paused = c.nodes.get(1).playback;
+  paused.time = 8;
+  c.player = paused;
+  c.step(5);
+  assert.equal(paused.time, 13);
+  assert.equal(paused.paused, true);
+
+  const playing = c.nodes.get(2).playback;
+  playing.paused = false;
+  playing.time = 8;
+  c.player = playing;
+  c.step(-5);
+  assert.equal(playing.time, 3);
+  assert.equal(playing.paused, false);
+  c.step(100);
+  assert.equal(playing.time, 20);
+  assert.equal(playing.paused, false);
 });
 function handoff(c, tier) {
   const node = c.nodes.get(1), active = node.playback, standby = new Video();

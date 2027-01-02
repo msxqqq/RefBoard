@@ -3150,10 +3150,10 @@ $("speedControl").onfocusout = (e) => {
   if (e.relatedTarget && !$("speedControl").contains(e.relatedTarget)) closeRates();
 };
 function step(seconds) {
-  if (player) {
-    player.pause();
-    player.currentTime = clamp(player.currentTime + seconds, 0, player.duration || 0);
-  }
+  if (!player) return;
+  // Seeking must not change playback intent: a paused clip stays paused on
+  // the target frame, while a playing clip continues from the new position.
+  player.currentTime = clamp(player.currentTime + seconds, 0, player.duration || 0);
 }
 
 function edge(x, y) {
@@ -4447,7 +4447,9 @@ const helpSections = [
   ]],
   ["视频与 GIF", [
     ["play", "播放或暂停。多选时一起切换所选视频和 GIF。"],
-    "prevFrame", "nextFrame", "backward", "forward",
+    "prevFrame", "nextFrame",
+    ["backward", "后退 5 秒；暂停时保持暂停，播放中继续播放。"],
+    ["forward", "前进 5 秒；暂停时保持暂停，播放中继续播放。"],
     ["mute", "切换所选视频静音。多选时全部一起切换。"],
     ["声音按钮", "直接点击在静音和有声之间切换；悬停向上弹出音量滑条，拖动调整音量。"],
     ["Enter / Space", "操作聚焦的倍速按钮或倍速选项"],
