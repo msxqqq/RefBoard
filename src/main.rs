@@ -47,6 +47,9 @@ enum Msg {
     ClipboardCopied { token: String, seq: u32 },
     ClipboardCopyFailed { token: String, error: String },
     Update(updates::Notice),
+    UpdateProgress(u64, Option<u64>),
+    UpdateReady(PathBuf),
+    UpdateFailed(String),
     EmbedSize { id: u64, w: u32, h: u32 },
     EmbedClosed { id: u64, reason: String },
     EmbedMinimized { id: u64, minimized: bool },
@@ -125,9 +128,42 @@ fn load_scene(path: PathBuf, mut next: u64) -> Result<Msg> {
     }
     Ok(Msg::Loaded(path, data))
 }
+fn stage_update(
+    notice: &updates::Notice,
+    proxy: &EventLoopProxy<Msg>,
+) -> std::result::Result<PathBuf, String> {
+    let exe = env::current_exe().map_err(|e| format!("无法定位当前程序：{e}"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "无法定位程序目录".to_string())?
+        .to_path_buf();
+    let temp = env::temp_dir().join(format!(
+        "RefBoard-update-{}-{}.exe",
+        notice.version(),
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&temp);
+    if let Err(error) = notice.download(&temp, |done, total| {
+        let _ = proxy.send_event(Msg::UpdateProgress(done, total));
+    }) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    let staged = dir.join(format!(".RefBoard-update-{}.exe", std::process::id()));
+    let _ = fs::remove_file(&staged);
+    if let Err(error) = fs::copy(&temp, &staged) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("无法写入程序目录：{error}"));
+    }
+    let _ = fs::remove_file(&temp);
+    Ok(staged)
+}
 struct App {
     startup: Option<thread::JoinHandle<Result<Msg>>>,
     check_updates_on_ready: bool,
+    update: Option<updates::Notice>,
+    updating: bool,
+    title_file: Option<String>,
     web: WebView,
     win: Window,
     proxy: EventLoopProxy<Msg>,
@@ -160,7 +196,12 @@ impl App {
             if self.dirty { "*" } else { "" },
             name,
             if name.is_empty() { "" } else { " - " }
-        ))
+        ));
+        let label = self.title_file.as_deref().unwrap_or("RefBoard");
+        self.notify(json!({
+            "event":"title",
+            "text":if self.dirty { format!("*{label}") } else { label.to_string() }
+        }));
     }
     fn update_recent(&mut self, path: PathBuf) {
         self.recent.retain(|p| p != &path && p.exists());
@@ -309,6 +350,7 @@ impl App {
                     | "pass"
                     | "addPaths"
                     | "openWeb"
+                    | "updateInstall"
             )
         {
             return Ok(());
@@ -334,6 +376,42 @@ impl App {
                         Value::Null,
                     )?
                 }
+            }
+            "updateInstall" => {
+                if self.updating {
+                    return Ok(());
+                }
+                if self.busy {
+                    self.notify(json!({
+                        "event":"updateStatus",
+                        "state":"error",
+                        "text":"正在处理当前操作，请稍候再更新"
+                    }));
+                    return Ok(());
+                }
+                let Some(notice) = self.update.clone() else {
+                    self.notify(json!({
+                        "event":"updateStatus",
+                        "state":"error",
+                        "text":"当前没有可用的更新"
+                    }));
+                    return Ok(());
+                };
+                self.updating = true;
+                let version = notice.version().to_string();
+                self.notify(json!({
+                    "event":"updateStatus",
+                    "state":"downloading",
+                    "text":format!("正在下载 {version}…")
+                }));
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    let message = match stage_update(&notice, &proxy) {
+                        Ok(path) => Msg::UpdateReady(path),
+                        Err(error) => Msg::UpdateFailed(error),
+                    };
+                    let _ = proxy.send_event(message);
+                });
             }
             "dirty" => {
                 self.dirty = v["value"] == true;
@@ -554,6 +632,7 @@ impl App {
             }
             "new" => {
                 self.current = None;
+                self.title_file = None;
                 self.dirty = false;
                 self.title();
                 crate::proxy::cancel_background_generations();
@@ -769,7 +848,43 @@ impl App {
         match msg {
             Msg::Input(v) => return self.input(v),
             Msg::Update(notice) => {
+                self.update = Some(notice.clone());
                 self.notify(json!({"event":"update","notice":notice}));
+                return Ok(());
+            }
+            Msg::UpdateProgress(done, total) => {
+                self.notify(json!({"event":"updateProgress","done":done,"total":total}));
+                return Ok(());
+            }
+            Msg::UpdateReady(path) => {
+                self.notify(json!({
+                    "event":"updateStatus",
+                    "state":"installing",
+                    "text":"正在安装更新并重启…"
+                }));
+                match updates::install(&path) {
+                    Ok(()) => {
+                        let _ = self.proxy.send_event(Msg::Exit);
+                    }
+                    Err(error) => {
+                        let _ = fs::remove_file(&path);
+                        self.updating = false;
+                        self.notify(json!({
+                            "event":"updateStatus",
+                            "state":"error",
+                            "text":format!("更新失败：{error}")
+                        }));
+                    }
+                }
+                return Ok(());
+            }
+            Msg::UpdateFailed(error) => {
+                self.updating = false;
+                self.notify(json!({
+                    "event":"updateStatus",
+                    "state":"error",
+                    "text":format!("更新失败：{error}")
+                }));
                 return Ok(());
             }
             Msg::Hover(active) => {
@@ -802,6 +917,9 @@ impl App {
                 crate::proxy::cancel_background_generations();
                 let pur = extension(&path) == "pur";
                 self.current = if pur { None } else { Some(path.clone()) };
+                self.title_file = path
+                    .file_stem()
+                    .map(|name| name.to_string_lossy().into_owned());
                 if !pur {
                     self.update_recent(path)
                 }
@@ -861,6 +979,9 @@ impl App {
             Msg::Extracted => self.notify(json!({"event":"toast","text":"附件已另存"})),
             Msg::Saved(path) => {
                 self.current = Some(path.clone());
+                self.title_file = path
+                    .file_stem()
+                    .map(|name| name.to_string_lossy().into_owned());
                 self.update_recent(path);
                 self.dirty = false;
                 self.title();
@@ -1405,6 +1526,9 @@ fn run() -> Result<()> {
     let mut app = App {
         startup,
         check_updates_on_ready: true,
+        update: None,
+        updating: false,
+        title_file: None,
         web,
         win,
         proxy: events.create_proxy(),
@@ -1502,6 +1626,8 @@ fn run() -> Result<()> {
     })
 }
 fn main() {
+    updates::wait_for_previous_process();
+    updates::cleanup_old();
     // A broken optional helper (for example an FFprobe missing a DLL) must be
     // reported as a normal error/toast, not an OS loader dialog that blocks the
     // caller. Child processes inherit this error mode.

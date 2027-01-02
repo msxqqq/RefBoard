@@ -78,6 +78,7 @@
       /><button>完成</button>
     </div>
     <header id="titlebar">
+      <div id="windowTitle">RefBoard</div>
       <input
         type="range"
         id="opacity"
@@ -103,7 +104,9 @@
     <div id="busy" hidden></div>
     <aside id="updateNotice" aria-labelledby="updateTitle" hidden>
       <h3 id="updateTitle" role="status"></h3>
-      <a id="updateLink"></a>
+      <button id="updateDownload">下载最新并重启</button>
+      <div id="updateStatus" role="status" hidden></div>
+      <div id="updateProgress" hidden><div id="updateProgressBar"></div></div>
       <footer><button id="dismissUpdate">关闭</button></footer>
     </aside>
     <dialog id="modal">

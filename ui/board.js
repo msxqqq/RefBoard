@@ -123,12 +123,73 @@ function externalLink(link, url, label = url) {
   };
   return link;
 }
-function showUpdate({ version, url }) {
+let updatePending = false,
+  updateVersion = "";
+function setUpdateStatus(text) {
+  const status = $("updateStatus");
+  if (status.textContent !== text) status.textContent = text;
+  status.hidden = !text;
+}
+function resetUpdateProgress() {
+  const progress = $("updateProgress");
+  progress.hidden = true;
+  progress.classList.remove("indeterminate");
+  $("updateProgressBar").style.width = "0%";
+}
+function setUpdatePending(pending, text = "", downloading = false) {
+  updatePending = pending;
+  $("updateDownload").disabled = pending;
+  $("dismissUpdate").disabled = pending;
+  setUpdateStatus(text);
+  if (downloading) {
+    const progress = $("updateProgress");
+    progress.hidden = false;
+    progress.classList.add("indeterminate");
+    $("updateProgressBar").style.width = "0%";
+  } else resetUpdateProgress();
+}
+function setUpdateProgress(done, total) {
+  const progress = $("updateProgress");
+  const bar = $("updateProgressBar");
+  progress.hidden = false;
+  const size = Number(total);
+  if (!(size > 0)) {
+    progress.classList.add("indeterminate");
+    return;
+  }
+  progress.classList.remove("indeterminate");
+  const percent = Math.max(0, Math.min(100, Math.round((Number(done) / size) * 100)));
+  bar.style.width = percent + "%";
+  if (updatePending && updateVersion)
+    setUpdateStatus(`正在下载 ${updateVersion}… ${percent}%`);
+}
+function showUpdate({ version }) {
+  updateVersion = version;
   $("updateTitle").textContent = `RefBoard ${version} 已发布`;
-  externalLink($("updateLink"), url, "下载 Windows x64 EXE");
+  setUpdatePending(false);
   $("updateNotice").hidden = false;
   syncDirectRects();
 }
+function installUpdate() {
+  if (updatePending) return;
+  setUpdatePending(true, "正在准备更新…");
+  send("updateInstall");
+}
+$("updateDownload").onclick = () => {
+  if (updatePending) return;
+  if (!dirty) return installUpdate();
+  dialog("更新前保存更改？", "更新会关闭并重启 RefBoard，当前场景有未保存的更改。", [
+    ["取消"],
+    ["不保存并更新", installUpdate],
+    [
+      "保存并更新",
+      () => {
+        afterSave = installUpdate;
+        save();
+      },
+    ],
+  ]);
+};
 $("dismissUpdate").onclick = () => {
   $("updateNotice").hidden = true;
   syncDirectRects();
@@ -4187,6 +4248,16 @@ window.receive = (msg) => {
       break;
     case "update":
       showUpdate(msg.notice);
+      break;
+    case "title":
+      $("windowTitle").textContent = msg.text || "RefBoard";
+      $("windowTitle").title = msg.text || "";
+      break;
+    case "updateStatus":
+      setUpdatePending(msg.state !== "error", msg.text || "", msg.state === "downloading");
+      break;
+    case "updateProgress":
+      setUpdateProgress(msg.done, msg.total);
       break;
     case "opacity":
       if (!opacitySlider.matches(":active")) opacitySlider.value = msg.level;
